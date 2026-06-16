@@ -30,3 +30,32 @@ source venv/bin/activate  # Windows: venv\Scripts\activate
 
 pip install -r requirements.txt
 ```
+
+## Data Fetching
+
+Set `FRED_API_KEY` in `.env` before fetching FRED macro series.
+
+```bash
+FRED_API_KEY=your_fred_api_key
+```
+
+Fetch and cache OHLCV bars from Yahoo Finance:
+
+```bash
+python data/yfinance_fetcher.py AAPL MSFT SPY --start 2020-01-01 --end 2024-01-01
+```
+
+Fetch and cache macro series from FRED:
+
+```bash
+python data/fred_fetcher.py FEDFUNDS CPIAUCSL UNRATE DGS10 --start 2020-01-01
+```
+
+Inspect cached symbols or macro series:
+
+```bash
+python data/sqlite_cache.py --list symbols
+python data/sqlite_cache.py --list macro
+```
+
+The default SQLite database is written to `data/cache/algotrade.db`.
