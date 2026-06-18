@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+
+DEFAULT_LOG_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "cache" / "decisions.db"
+
+
+class DecisionLogger:
+    """SQLite flight recorder for agent outputs, decisions, and portfolio state."""
+
+    def __init__(self, db_path: str | Path = DEFAULT_LOG_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agent_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    bar_date TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    output_json TEXT NOT NULL,
+                    latency_ms REAL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_agent_logs_lookup
+                    ON agent_logs (agent_name, ticker, bar_date);
+
+                CREATE TABLE IF NOT EXISTS decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    bar_date TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    final_action TEXT NOT NULL,
+                    weighted_score REAL,
+                    analyst_signal TEXT,
+                    risk_decision TEXT,
+                    macro_regime TEXT,
+                    execution_order TEXT,
+                    full_reasoning_chain TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_decisions_lookup
+                    ON decisions (ticker, bar_date, final_action);
+
+                CREATE TABLE IF NOT EXISTS portfolio_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    bar_date TEXT NOT NULL,
+                    cash REAL NOT NULL,
+                    total_value REAL NOT NULL,
+                    drawdown_pct REAL NOT NULL,
+                    positions_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_portfolio_snapshots_bar_date
+                    ON portfolio_snapshots (bar_date);
+                """
+            )
+
+    def log_agent_output(
+        self,
+        *,
+        bar_date: str | date | datetime,
+        ticker: str,
+        agent_name: str,
+        output: Any,
+        latency_ms: float | None = None,
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Persist one agent's raw output for one ticker/bar."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO agent_logs (
+                    timestamp, bar_date, ticker, agent_name, output_json, latency_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _timestamp_key(timestamp),
+                    _date_key(bar_date),
+                    _normalize_ticker(ticker),
+                    _normalize_name(agent_name),
+                    _to_json(output),
+                    _nullable_float(latency_ms),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def log_decision(
+        self,
+        *,
+        bar_date: str | date | datetime,
+        ticker: str,
+        final_action: str,
+        weighted_score: float | None = None,
+        analyst_signal: Any = None,
+        risk_decision: Any = None,
+        macro_regime: Any = None,
+        execution_order: Any = None,
+        full_reasoning_chain: Any = None,
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Persist the orchestrator's final decision for one ticker/bar."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO decisions (
+                    timestamp, bar_date, ticker, final_action, weighted_score,
+                    analyst_signal, risk_decision, macro_regime, execution_order,
+                    full_reasoning_chain
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _timestamp_key(timestamp),
+                    _date_key(bar_date),
+                    _normalize_ticker(ticker),
+                    _normalize_action(final_action),
+                    _nullable_float(weighted_score),
+                    _optional_json(analyst_signal),
+                    _optional_json(risk_decision),
+                    _optional_json(macro_regime),
+                    _optional_json(execution_order),
+                    _to_json(full_reasoning_chain or {}),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def log_portfolio_snapshot(
+        self,
+        *,
+        bar_date: str | date | datetime,
+        cash: float,
+        total_value: float,
+        drawdown_pct: float,
+        positions: Any,
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Persist a portfolio snapshot after a bar."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO portfolio_snapshots (
+                    timestamp, bar_date, cash, total_value, drawdown_pct,
+                    positions_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _timestamp_key(timestamp),
+                    _date_key(bar_date),
+                    float(cash),
+                    float(total_value),
+                    float(drawdown_pct),
+                    _to_json(positions),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def log_portfolio(self, *, bar_date: str | date | datetime, portfolio: Any) -> int:
+        """Persist a snapshot from a Portfolio-like object."""
+        return self.log_portfolio_snapshot(
+            bar_date=bar_date,
+            cash=float(portfolio.get_cash()),
+            total_value=float(portfolio.get_total_value()),
+            drawdown_pct=float(portfolio.get_drawdown()),
+            positions=_positions_payload(portfolio),
+        )
+
+    def get_agent_logs(
+        self,
+        *,
+        ticker: str | None = None,
+        agent_name: str | None = None,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        return self._read_table(
+            "agent_logs",
+            ticker=ticker,
+            agent_name=agent_name,
+            start=start,
+            end=end,
+        )
+
+    def get_decisions(
+        self,
+        *,
+        ticker: str | None = None,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        return self._read_table("decisions", ticker=ticker, start=start, end=end)
+
+    def get_portfolio_snapshots(
+        self,
+        *,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        return self._read_table("portfolio_snapshots", start=start, end=end)
+
+    def _read_table(
+        self,
+        table: str,
+        *,
+        ticker: str | None = None,
+        agent_name: str | None = None,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        query = [f"SELECT * FROM {table} WHERE 1 = 1"]
+        params: list[Any] = []
+
+        if ticker is not None:
+            query.append("AND ticker = ?")
+            params.append(_normalize_ticker(ticker))
+        if agent_name is not None:
+            query.append("AND agent_name = ?")
+            params.append(_normalize_name(agent_name))
+        if start is not None:
+            query.append("AND bar_date >= ?")
+            params.append(_date_key(start))
+        if end is not None:
+            query.append("AND bar_date <= ?")
+            params.append(_date_key(end))
+
+        query.append("ORDER BY bar_date, id")
+        with self.connect() as conn:
+            return pd.read_sql_query(" ".join(query), conn, params=params)
+
+
+def _positions_payload(portfolio: Any) -> dict[str, dict[str, float]]:
+    return {
+        symbol: {
+            "quantity": position.quantity,
+            "avg_cost": position.avg_cost,
+            "last_price": position.last_price,
+            "market_value": position.market_value,
+            "unrealized_pnl": position.unrealized_pnl,
+        }
+        for symbol, position in portfolio.positions.items()
+    }
+
+
+def _to_json(value: Any) -> str:
+    return json.dumps(_to_jsonable(value), sort_keys=True, separators=(",", ":"))
+
+
+def _optional_json(value: Any) -> str | None:
+    if value is None:
+        return None
+    return _to_json(value)
+
+
+def _to_jsonable(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if is_dataclass(value):
+        return _to_jsonable(asdict(value))
+    if isinstance(value, Mapping):
+        return {str(key): _to_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_jsonable(item) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+def _timestamp_key(value: datetime | None) -> str:
+    timestamp = value or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.isoformat()
+
+
+def _date_key(value: str | date | datetime) -> str:
+    timestamp = pd.Timestamp(value)
+    if pd.isna(timestamp):
+        raise ValueError(f"Invalid bar_date: {value!r}.")
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_convert("UTC").tz_localize(None)
+    return timestamp.date().isoformat()
+
+
+def _normalize_ticker(ticker: str) -> str:
+    normalized = str(ticker).strip().upper()
+    if not normalized:
+        raise ValueError("ticker cannot be empty.")
+    return normalized
+
+
+def _normalize_name(name: str) -> str:
+    normalized = str(name).strip()
+    if not normalized:
+        raise ValueError("name cannot be empty.")
+    return normalized
+
+
+def _normalize_action(action: str) -> str:
+    normalized = str(action).strip().upper()
+    if not normalized:
+        raise ValueError("final_action cannot be empty.")
+    return normalized
+
+
+def _nullable_float(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return float(value)
