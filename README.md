@@ -48,7 +48,7 @@ python data/yfinance_fetcher.py AAPL MSFT SPY --start 2020-01-01 --end 2024-01-0
 Fetch and cache macro series from FRED:
 
 ```bash
-python data/fred_fetcher.py FEDFUNDS CPIAUCSL UNRATE DGS10 --start 2020-01-01
+python data/fred_fetcher.py --start 2020-01-01
 ```
 
 Inspect cached symbols or macro series:
