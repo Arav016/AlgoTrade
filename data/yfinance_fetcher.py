@@ -1,109 +1,345 @@
-"""Fetch OHLCV bars from Yahoo Finance."""
-
 from __future__ import annotations
-
 import argparse
+import logging
 from pathlib import Path
 from typing import Iterable
-
 import pandas as pd
 import yfinance as yf
+from data.sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
 
-try:
-    from data.sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
-except ModuleNotFoundError:
-    from sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
+log = logging.getLogger(__name__)
+
+_OHLCV_RENAME: dict[str, str] = {
+    "Open":      "open",
+    "High":      "high",
+    "Low":       "low",
+    "Close":     "close",
+    "Adj Close": "adj_close",
+    "Volume":    "volume",
+}
+_OHLCV_COLS = ["open", "high", "low", "close", "adj_close", "volume"]
+
+def _normalize_frame(raw: pd.DataFrame) -> pd.DataFrame:
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw = raw.copy()
+        raw.columns = raw.columns.get_level_values(0)
+
+    # fix names
+    raw = raw.rename(columns=_OHLCV_RENAME)
+
+    # 3. Keep only canonical columns that are actually present
+    present = [c for c in _OHLCV_COLS if c in raw.columns]
+    missing = set(_OHLCV_COLS) - set(present)
+    if missing:
+        log.warning("Columns missing after rename: %s", missing)
+    raw = raw[present]
+
+    # 4. Normalize index to tz-naive (stored as UTC-equivalent, no offset)
+    raw.index = pd.to_datetime(raw.index)
+    if raw.index.tz is not None:
+        raw.index = raw.index.tz_localize(None)   
+
+    
+    return raw.apply(pd.to_numeric, errors="coerce")
 
 
-def fetch_ohlcv(
+def _download_single(
     symbol: str,
     start: str,
-    end: str | None = None,
-    interval: str = "1d",
+    end: str | None,
+    interval: str,
 ) -> pd.DataFrame:
-    """Fetch OHLCV data for one symbol and normalize column names."""
-    frame = yf.download(
-        symbol,
-        start=start,
-        end=end,
-        interval=interval,
-        auto_adjust=False,
-        progress=False,
-        threads=False,
-    )
+    
+    try:
+        raw = yf.download(
+            symbol,
+            start=start,
+            end=end,
+            interval=interval,
+            auto_adjust=False,
+            progress=False,
+            threads=False,
+        )
+    except Exception as exc:         
+        log.error("yf.download failed for %s: %s", symbol, exc)
+        return pd.DataFrame()
 
-    if frame.empty:
-        return frame
-
-    if isinstance(frame.columns, pd.MultiIndex):
-        frame.columns = frame.columns.get_level_values(0)
-
-    frame = frame.rename(
-        columns={
-            "Open": "open",
-            "High": "high",
-            "Low": "low",
-            "Close": "close",
-            "Adj Close": "adj_close",
-            "Volume": "volume",
-        }
-    )
-    frame.index = pd.to_datetime(frame.index).tz_localize(None)
-    frame = frame[["open", "high", "low", "close", "adj_close", "volume"]]
-    return frame.apply(pd.to_numeric, errors="coerce")
+    return raw
 
 
-def fetch_many(
-    symbols: Iterable[str],
-    start: str,
-    end: str | None = None,
-    interval: str = "1d",
-) -> dict[str, pd.DataFrame]:
+def _extract_symbol_from_batch(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    
+    try:
+        # level=1 is the ticker level; level=0 is the field (Open, Close)
+        return raw.xs(symbol, axis=1, level=1)
+    except KeyError:
+        log.warning("Symbol %s not found in batch download result.", symbol)
+        return pd.DataFrame()
+
+def fetch_ohlcv(symbol: str,start: str,end: str | None = None,interval: str = "1d") -> pd.DataFrame:
+    
+    symbol = symbol.upper()
+    raw = _download_single(symbol, start, end, interval)
+
+    if raw.empty:
+        log.warning("fetch_ohlcv: no data returned for %s.", symbol)
+        return pd.DataFrame()
+
+    return _normalize_frame(raw)
+
+
+def fetch_many(symbols: Iterable[str],start: str,end: str | None = None,interval: str = "1d") -> dict[str, pd.DataFrame]:
+
+    symbol_list = [s.upper() for s in symbols]
+
+    if not symbol_list:
+        return {}
+
+    
+    if len(symbol_list) == 1:
+        sym = symbol_list[0]
+        frame = fetch_ohlcv(sym, start, end, interval)
+        return {sym: frame} if not frame.empty else {}
+
+    # Batch download
+    try:
+        raw = yf.download(
+            symbol_list,
+            start=start,
+            end=end,
+            interval=interval,
+            auto_adjust=False,
+            progress=False,
+            threads=False,    
+        )
+    except Exception as exc:
+        log.error("Batch yf.download failed: %s", exc)
+        return {}
+
+    if raw.empty:
+        log.warning("fetch_many: batch download returned no data.")
+        return {}
+
+    result: dict[str, pd.DataFrame] = {}
+    for symbol in symbol_list:
+
+        slice_ = _extract_symbol_from_batch(raw, symbol)
+        if slice_.empty:
+            continue
+        normalized = _normalize_frame(slice_)
+        if not normalized.empty:
+            result[symbol] = normalized
+
+    return result
+
+
+def fetch_earnings(symbol: str) -> pd.DataFrame:
+    """
+    Fetch historical earnings surprises for a symbol.
+
+    Columns returned: eps_estimate, eps_actual, eps_surprise, surprise_pct
+    Returns an empty DataFrame if no data is available.
+    """
+    symbol = symbol.upper()
+    try:
+        ticker = yf.Ticker(symbol)
+        earnings = ticker.earnings_history
+    except Exception as exc:
+        log.error("fetch_earnings failed for %s: %s", symbol, exc)
+        return pd.DataFrame()
+
+    if earnings is None or earnings.empty:
+        log.warning("No earnings history found for %s.", symbol)
+        return pd.DataFrame()
+
+    earnings = earnings.copy()
+    earnings.index = pd.to_datetime(earnings.index)
+    if earnings.index.tz is not None:
+        earnings.index = earnings.index.tz_localize(None)
+
+    return earnings.rename(columns={
+        "epsEstimate":    "eps_estimate",
+        "epsActual":      "eps_actual",
+        "epsDifference":  "eps_surprise",
+        "surprisePercent":"surprise_pct",
+    })
+
+
+def fetch_fundamentals(symbol: str) -> dict:
+    """
+    Fetch point-in-time fundamental ratios for a symbol.
+
+    All values sourced from yfinance Ticker.info. Missing fields are None.
+    These change slowly — cache with a long TTL (e.g. 24h).
+    """
+    symbol = symbol.upper()
+    try:
+        info = yf.Ticker(symbol).info
+    except Exception as exc:
+        log.error("fetch_fundamentals failed for %s: %s", symbol, exc)
+        return {}
+
     return {
-        symbol.upper(): fetch_ohlcv(symbol, start=start, end=end, interval=interval)
-        for symbol in symbols
+        "pe_ratio":        info.get("trailingPE"),
+        "forward_pe":      info.get("forwardPE"),
+        "pb_ratio":        info.get("priceToBook"),
+        "revenue_growth":  info.get("revenueGrowth"),
+        "earnings_growth": info.get("earningsGrowth"),
+        "profit_margin":   info.get("profitMargins"),
+        "debt_to_equity":  info.get("debtToEquity"),
+        "free_cashflow":   info.get("freeCashflow"),
+        "market_cap":      info.get("marketCap"),
+        "week_52_high":    info.get("fiftyTwoWeekHigh"),
+        "week_52_low":     info.get("fiftyTwoWeekLow"),
+        "analyst_target":  info.get("targetMeanPrice"),
+        "short_float_pct": info.get("shortPercentOfFloat"),
     }
 
+def validate_ohlcv(symbol: str,frame: pd.DataFrame,null_threshold: float = 0.05,) -> pd.DataFrame:
+    
+    if frame.empty:
+        raise ValueError(f"{symbol}: empty DataFrame — nothing to validate.")
+
+
+    required = {"open", "high", "low", "close", "volume"}
+    missing_cols = required - set(frame.columns)
+    if missing_cols:
+        raise ValueError(f"{symbol}: missing required columns {sorted(missing_cols)}.")
+
+    
+    null_frac = frame[list(required)].isnull().mean()
+    bad = null_frac[null_frac > null_threshold]
+    if not bad.empty:
+        details = ", ".join(f"{col}={frac:.1%}" for col, frac in bad.items())
+        raise ValueError(
+            f"{symbol}: null fraction exceeds {null_threshold:.0%} threshold "
+            f"in [{details}]. Possible data gap or delisted ticker."
+        )
+
+    
+    nonpos = (frame["close"] <= 0) & frame["close"].notna()
+    if nonpos.any():
+        count = int(nonpos.sum())
+        raise ValueError(
+            f"{symbol}: {count} bar(s) with non-positive close price. "
+            "Check for reverse splits or bad data."
+        )
+
+    
+    inverted = (frame["high"] < frame["low"]) & frame[["high", "low"]].notna().all(axis=1)
+    if inverted.any():
+        first_bad = frame.index[inverted][0]
+        raise ValueError(
+            f"{symbol}: high < low on {first_bad.date()} — corrupt OHLC bar."
+        )
+
+
+    close_above_high = (frame["close"] > frame["high"]) & frame[["close", "high"]].notna().all(axis=1)
+    close_below_low  = (frame["close"] < frame["low"])  & frame[["close", "low"]].notna().all(axis=1)
+    oob = close_above_high | close_below_low
+    if oob.any():
+        count = int(oob.sum())
+        raise ValueError(
+            f"{symbol}: {count} bar(s) where close is outside [low, high]. "
+            "Likely a split adjustment mismatch."
+        )
+
+    
+    zero_vol = (frame["volume"].fillna(0) < 1e-6)
+    zero_frac = zero_vol.mean()
+    if zero_frac > 0.10:
+        raise ValueError(
+            f"{symbol}: {zero_frac:.1%} of bars have zero volume "
+            "(threshold 10%). Possible illiquid or halted ticker."
+        )
+
+    return frame
+
+
+def detect_gaps(frame: pd.DataFrame,interval: str = "1d") -> list[tuple[pd.Timestamp, pd.Timestamp]]: 
+    if interval != "1d" or frame.empty:
+        return []
+
+    # bdate_range produces Mon-Fri dates — drop tz info to match tz-naive index
+    index_dates = frame.index.normalize()   # zero out any time component
+    expected = pd.bdate_range(index_dates[0], index_dates[-1]).normalize()
+
+    missing = expected.difference(index_dates)
+    if missing.empty:
+        return []
+
+    gaps: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    
+    series = missing.to_series().reset_index(drop=True)
+    group_id = (series.diff() > pd.Timedelta("1D")).cumsum()
+    for _, group in series.groupby(group_id):
+        gaps.append((group.iloc[0], group.iloc[-1]))
+
+    return gaps
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Fetch OHLCV bars with yfinance.")
-    parser.add_argument("symbols", nargs="+", help="Ticker symbols, e.g. AAPL MSFT SPY.")
-    parser.add_argument("--start", required=True, help="Start date, YYYY-MM-DD.")
-    parser.add_argument("--end", help="End date, YYYY-MM-DD. Yahoo treats this as exclusive.")
-    parser.add_argument("--interval", default="1d", help="Bar interval, e.g. 1d, 1h, 5m.")
-    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite database path.")
-    parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="Print row counts without saving to SQLite.",
+    p = argparse.ArgumentParser(
+        description="Fetch, validate, and cache OHLCV bars via yfinance.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        "--csv-dir",
-        help="Optional directory to also write CSV files.",
-    )
-    return parser
+    p.add_argument("symbols", nargs="+", metavar="SYMBOL",
+                   help="One or more ticker symbols, e.g. AAPL MSFT SPY.")
+    p.add_argument("--start", required=True, metavar="YYYY-MM-DD",
+                   help="Inclusive start date.")
+    p.add_argument("--end", metavar="YYYY-MM-DD",
+                   help="Exclusive end date (Yahoo convention). Defaults to today.")
+    p.add_argument("--interval", default="1d",
+                   help="Bar interval: 1d, 1h, 5m, etc.")
+    p.add_argument("--db", default=str(DEFAULT_DB_PATH), metavar="PATH",
+                   help="SQLite database path for caching.")
+    p.add_argument("--no-cache", action="store_true",
+                   help="Skip writing to SQLite; just print row counts.")
+    p.add_argument("--csv-dir", metavar="DIR",
+                   help="Also write per-symbol CSV files to this directory.")
+    p.add_argument("--null-threshold", type=float, default=0.05, metavar="FRAC",
+                   help="Max allowed null fraction per column (0–1).")
+    return p
 
 
 def main(argv: Iterable[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
     cache = None if args.no_cache else SQLiteCache(args.db)
     csv_dir = Path(args.csv_dir) if args.csv_dir else None
-
     if csv_dir:
         csv_dir.mkdir(parents=True, exist_ok=True)
 
-    for symbol, frame in fetch_many(
+    # Single batch download for all symbols
+    results = fetch_many(
         args.symbols,
         start=args.start,
         end=args.end,
         interval=args.interval,
-    ).items():
-        row_count = len(frame)
-        if cache:
-            row_count = cache.upsert_ohlcv(symbol, frame, interval=args.interval)
-        if csv_dir:
-            frame.to_csv(csv_dir / f"{symbol}_{args.interval}.csv")
-        print(f"{symbol}: {row_count} rows")
+    )
+
+    for symbol, frame in results.items():
+        try:
+            
+            clean = validate_ohlcv(symbol, frame, null_threshold=args.null_threshold)
+            
+            clean = clean.dropna()
+
+            gaps = detect_gaps(clean, args.interval)
+
+            row_count = len(clean)
+            if cache:
+                row_count = cache.upsert_ohlcv(symbol, clean, interval=args.interval)
+            if csv_dir:
+                clean.to_csv(csv_dir / f"{symbol}_{args.interval}.csv")
+
+            gap_msg = f"  ⚠ {len(gaps)} gap(s) detected" if gaps else ""
+            print(f"  {symbol}: {row_count} rows{gap_msg}")
+
+        except ValueError as exc:
+            # Log and continue — one bad symbol should not abort the whole run
+            print(f"  {symbol}: FAILED — {exc}")
 
 
 if __name__ == "__main__":
