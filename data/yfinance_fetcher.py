@@ -5,7 +5,11 @@ from pathlib import Path
 from typing import Iterable
 import pandas as pd
 import yfinance as yf
-from data.sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
+
+try:
+    from data.sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
+except ModuleNotFoundError:
+    from sqlite_cache import DEFAULT_DB_PATH, SQLiteCache
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +22,7 @@ _OHLCV_RENAME: dict[str, str] = {
     "Volume":    "volume",
 }
 _OHLCV_COLS = ["open", "high", "low", "close", "adj_close", "volume"]
+_DAILY_INTERVALS = {"1d", "1wk", "1mo", "3mo"}
 
 def _normalize_frame(raw: pd.DataFrame) -> pd.DataFrame:
 
@@ -132,6 +137,38 @@ def fetch_many(symbols: Iterable[str],start: str,end: str | None = None,interval
             result[symbol] = normalized
 
     return result
+
+
+def get_ohlcv_cached(
+    symbol: str,
+    start: str,
+    end: str,
+    interval: str = "1d",
+    cache: SQLiteCache | None = None,
+) -> pd.DataFrame:
+    """Load OHLCV from cache when coverage exists, otherwise fetch and cache it."""
+    symbol = symbol.upper()
+    cache_end = _cache_end_for_yahoo_end(end, interval)
+    if cache is not None and cache.has_ohlcv(symbol, start, cache_end, interval):
+        return cache.load_ohlcv(symbol, start, cache_end, interval)
+
+    frame = fetch_ohlcv(symbol, start, end, interval)
+    if cache is not None and not frame.empty:
+        cache.upsert_ohlcv(symbol, frame, interval=interval)
+    return frame
+
+
+def _cache_end_for_yahoo_end(end: str, interval: str) -> str:
+    """Convert Yahoo's exclusive end date into an inclusive cache end key."""
+    timestamp = pd.Timestamp(end)
+    if pd.isna(timestamp):
+        raise ValueError(f"Invalid end date: {end!r}.")
+
+    if interval in _DAILY_INTERVALS and timestamp == timestamp.normalize():
+        return (timestamp - pd.Timedelta(days=1)).date().isoformat()
+    if timestamp == timestamp.normalize():
+        return (timestamp - pd.Timedelta(microseconds=1)).isoformat()
+    return timestamp.isoformat()
 
 
 def fetch_earnings(symbol: str) -> pd.DataFrame:
@@ -311,13 +348,32 @@ def main(argv: Iterable[str] | None = None) -> None:
     if csv_dir:
         csv_dir.mkdir(parents=True, exist_ok=True)
 
-    # Single batch download for all symbols
-    results = fetch_many(
-        args.symbols,
-        start=args.start,
-        end=args.end,
-        interval=args.interval,
-    )
+    results: dict[str, pd.DataFrame] = {}
+    missing_symbols = [symbol.upper() for symbol in args.symbols]
+    if cache is not None and args.end is not None:
+        cache_end = _cache_end_for_yahoo_end(args.end, args.interval)
+        missing_symbols = []
+        for symbol in args.symbols:
+            symbol_key = symbol.upper()
+            if cache.has_ohlcv(symbol_key, args.start, cache_end, args.interval):
+                results[symbol_key] = cache.load_ohlcv(
+                    symbol_key,
+                    args.start,
+                    cache_end,
+                    args.interval,
+                )
+            else:
+                missing_symbols.append(symbol_key)
+
+    if missing_symbols:
+        results.update(
+            fetch_many(
+                missing_symbols,
+                start=args.start,
+                end=args.end,
+                interval=args.interval,
+            )
+        )
 
     for symbol, frame in results.items():
         try:

@@ -20,6 +20,7 @@ except ModuleNotFoundError:
 log = logging.getLogger(__name__)
 
 MIN_MACRO_SERIES = 5
+DEFAULT_MAX_MACRO_GAP_DAYS = 370
 DEFAULT_MACRO_SERIES: tuple[str, ...] = (
     "FEDFUNDS",
     "CPIAUCSL",
@@ -172,7 +173,7 @@ def fetch_many_macro_series(
 
 
 def macro_series_to_frame(series_by_id: Mapping[str, pd.Series]) -> pd.DataFrame:
-    """Outer-join macro series without forward-filling mixed-frequency data."""
+    """Join macro series and forward-fill values to a daily calendar."""
     if not series_by_id:
         raise ValueError("series_by_id cannot be empty.")
 
@@ -180,7 +181,98 @@ def macro_series_to_frame(series_by_id: Mapping[str, pd.Series]) -> pd.DataFrame
         {_normalize_series_id(series_id): series for series_id, series in series_by_id.items()}
     ).sort_index()
     frame.index.name = "date"
-    return frame
+    return resample_to_daily(frame)
+
+
+def resample_to_daily(
+    frame: pd.DataFrame,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    freq: str = "D",
+) -> pd.DataFrame:
+    """Forward-fill mixed-frequency FRED data onto a daily calendar.
+
+    This preserves point-in-time behavior: values are carried forward only after
+    their publication/observation date, and dates before the first observation
+    remain missing.
+    """
+    if frame.empty:
+        return frame.copy()
+
+    daily = frame.copy()
+    daily.index = pd.to_datetime(daily.index)
+    if daily.index.tz is not None:
+        daily.index = daily.index.tz_localize(None)
+    daily = daily.sort_index()
+
+    start_date = pd.Timestamp(start) if start is not None else daily.index.min()
+    end_date = pd.Timestamp(end) if end is not None else daily.index.max()
+    if pd.isna(start_date) or pd.isna(end_date):
+        raise ValueError("start and end must be valid dates.")
+    if start_date > end_date:
+        raise ValueError("start must be on or before end.")
+
+    calendar = pd.date_range(start_date.normalize(), end_date.normalize(), freq=freq)
+    daily = daily.reindex(daily.index.union(calendar)).sort_index().ffill()
+    daily = daily.reindex(calendar)
+    daily.index.name = "date"
+    return daily
+
+
+def validate_macro_series(
+    series_id: str,
+    series: pd.Series,
+    *,
+    min_observations: int = 2,
+    null_threshold: float = 0.20,
+    max_gap_days: int = DEFAULT_MAX_MACRO_GAP_DAYS,
+) -> pd.Series:
+    """Validate FRED observations before the Macro Watcher consumes them.
+
+    Catches FRED-specific failures: non-numeric/missing payloads, duplicate or
+    invalid observation dates, and stale/discontinued series with large gaps.
+    """
+    normalized_id = _normalize_series_id(series_id)
+    if series is None or len(series) == 0:
+        raise FredFetchError(f"{normalized_id}: FRED returned no observations.")
+    if min_observations < 1:
+        raise ValueError("min_observations must be at least 1.")
+    if not 0 <= null_threshold <= 1:
+        raise ValueError("null_threshold must be between 0 and 1.")
+    if max_gap_days < 1:
+        raise ValueError("max_gap_days must be positive.")
+
+    index = pd.to_datetime(series.index, errors="coerce")
+    if index.isna().any():
+        raise FredFetchError(f"{normalized_id}: contains invalid observation dates.")
+    if index.duplicated().any():
+        raise FredFetchError(f"{normalized_id}: contains duplicate observation dates.")
+
+    values = pd.to_numeric(pd.Series(series).to_numpy(), errors="coerce")
+    null_fraction = float(pd.isna(values).mean())
+    if null_fraction > null_threshold:
+        raise FredFetchError(
+            f"{normalized_id}: missing/non-numeric observations exceed "
+            f"{null_threshold:.0%} threshold ({null_fraction:.1%})."
+        )
+
+    cleaned = pd.Series(values, index=index, name=normalized_id, dtype="float64")
+    cleaned = cleaned.dropna().sort_index()
+    if len(cleaned) < min_observations:
+        raise FredFetchError(
+            f"{normalized_id}: only {len(cleaned)} usable observation(s); "
+            f"need at least {min_observations}."
+        )
+
+    gaps = cleaned.index.to_series().diff().dropna()
+    if not gaps.empty and gaps.max() > pd.Timedelta(days=max_gap_days):
+        raise FredFetchError(
+            f"{normalized_id}: largest observation gap is {gaps.max().days} days; "
+            f"threshold is {max_gap_days} days."
+        )
+
+    return cleaned
 
 
 def cache_macro_series(
@@ -199,6 +291,127 @@ def cache_macro_series(
         )
         for series_id, series in series_by_id.items()
     }
+
+
+def get_macro_series_cached(
+    series_id: str,
+    start: str,
+    end: str,
+    cache: SQLiteCache | None = None,
+    fred: Fred | None = None,
+    api_key: str | None = None,
+    *,
+    as_of_date: str | None = None,
+    drop_missing: bool = True,
+) -> pd.Series:
+    """Load one FRED series from cache when coverage exists, otherwise fetch it."""
+    normalized_id = _normalize_series_id(series_id)
+    normalized_as_of = _normalize_date(as_of_date, "as_of_date")
+    if cache is not None and cache.has_macro_series(
+        normalized_id,
+        start,
+        end,
+        vintage_date=normalized_as_of,
+    ):
+        return cache.load_macro_series(
+            normalized_id,
+            start,
+            end,
+            vintage_date=normalized_as_of,
+        )
+
+    series = fetch_macro_series(
+        normalized_id,
+        start=start,
+        end=end,
+        fred=fred,
+        api_key=api_key,
+        as_of_date=normalized_as_of,
+        drop_missing=drop_missing,
+    )
+    if cache is not None:
+        cache.upsert_macro_series(
+            normalized_id,
+            series,
+            vintage_date=normalized_as_of,
+        )
+    return series
+
+
+def get_many_macro_series_cached(
+    series_ids: Iterable[str] | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    cache: SQLiteCache | None = None,
+    fred: Fred | None = None,
+    api_key: str | None = None,
+    *,
+    as_of_date: str | None = None,
+    drop_missing: bool = True,
+    skip_errors: bool = False,
+    minimum_series: int = MIN_MACRO_SERIES,
+) -> dict[str, pd.Series]:
+    """Cache-first batch FRED fetch with partial cache-hit support."""
+    normalized_ids = _normalize_series_ids(series_ids)
+    _require_minimum_count(
+        actual=len(normalized_ids),
+        minimum=minimum_series,
+        item_name="unique macro series",
+    )
+
+    if cache is None or start is None or end is None:
+        return fetch_many_macro_series(
+            normalized_ids,
+            start=start,
+            end=end,
+            api_key=api_key,
+            fred=fred,
+            as_of_date=as_of_date,
+            drop_missing=drop_missing,
+            skip_errors=skip_errors,
+            minimum_series=minimum_series,
+        )
+
+    normalized_as_of = _normalize_date(as_of_date, "as_of_date")
+    fetched: dict[str, pd.Series] = {}
+    missing_ids: list[str] = []
+    for series_id in normalized_ids:
+        if cache.has_macro_series(
+            series_id,
+            start,
+            end,
+            vintage_date=normalized_as_of,
+        ):
+            fetched[series_id] = cache.load_macro_series(
+                series_id,
+                start,
+                end,
+                vintage_date=normalized_as_of,
+            )
+        else:
+            missing_ids.append(series_id)
+
+    if missing_ids:
+        fresh = fetch_many_macro_series(
+            missing_ids,
+            start=start,
+            end=end,
+            api_key=api_key,
+            fred=fred,
+            as_of_date=normalized_as_of,
+            drop_missing=drop_missing,
+            skip_errors=skip_errors,
+            minimum_series=1,
+        )
+        cache_macro_series(cache, fresh, vintage_date=normalized_as_of)
+        fetched.update(fresh)
+
+    _require_minimum_count(
+        actual=len(fetched),
+        minimum=minimum_series,
+        item_name="available macro series",
+    )
+    return {series_id: fetched[series_id] for series_id in normalized_ids if series_id in fetched}
 
 def _fetch_one_series(
     client: Fred,
@@ -241,22 +454,16 @@ def _clean_series(
     index = pd.to_datetime(raw.index, errors="coerce")
     values = pd.to_numeric(pd.Series(raw).to_numpy(), errors="coerce")
     cleaned = pd.Series(values, index=index, name=series_id, dtype="float64")
-    cleaned = cleaned.loc[~cleaned.index.isna()]
-    cleaned = cleaned.loc[~cleaned.index.duplicated(keep="last")].sort_index()
-
     if options.start is not None:
         cleaned = cleaned.loc[cleaned.index >= pd.Timestamp(options.start)]
     if options.end is not None:
         cleaned = cleaned.loc[cleaned.index <= pd.Timestamp(options.end)]
+
+    validated = validate_macro_series(series_id, cleaned)
     if options.drop_missing:
-        cleaned = cleaned.dropna()
+        return validated
 
-    if cleaned.empty:
-        raise FredFetchError(
-            f"{series_id}: no usable observations remain after cleaning."
-        )
-
-    return cleaned
+    return cleaned.loc[validated.index.min() : validated.index.max()].sort_index()
 
 def _normalize_series_ids(series_ids: Iterable[str] | None) -> tuple[str, ...]:
     selected = DEFAULT_MACRO_SERIES if series_ids is None else tuple(series_ids)
@@ -380,10 +587,12 @@ def main(argv: Iterable[str] | None = None) -> None:
     )
 
     try:
-        fetched = fetch_many_macro_series(
+        cache = None if args.no_cache else SQLiteCache(args.db)
+        fetched = get_many_macro_series_cached(
             args.series_ids or None,
             start=args.start,
             end=args.end,
+            cache=cache,
             api_key=args.api_key,
             as_of_date=args.as_of_date,
             drop_missing=not args.keep_missing,
@@ -398,19 +607,14 @@ def main(argv: Iterable[str] | None = None) -> None:
     }
     action = "fetched"
     if not args.no_cache:
-        cache = SQLiteCache(args.db)
-        row_counts = cache_macro_series(
-            cache,
-            fetched,
-            vintage_date=args.as_of_date,
-        )
-        action = "cached"
+        action = "available in cache"
 
     for series_id, series in fetched.items():
         first_date = series.index.min().date()
         last_date = series.index.max().date()
+        description = DEFAULT_SERIES_DESCRIPTIONS.get(series_id, "Custom FRED series")
         print(
-            f"{series_id}: {row_counts[series_id]} rows {action} "
+            f"{series_id} ({description}): {row_counts[series_id]} rows {action} "
             f"({first_date} to {last_date})"
         )
 

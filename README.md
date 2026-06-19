@@ -59,3 +59,50 @@ python data/sqlite_cache.py --list macro
 ```
 
 The default SQLite database is written to `data/cache/algotrade.db`.
+
+## Portfolio Tracking
+
+Track cash, positions, PnL, exposure, drawdown, trades, and equity curve:
+
+```python
+from portfolio import Portfolio
+
+portfolio = Portfolio(starting_cash=100_000)
+portfolio.buy("AAPL", quantity=10, price=180.0)
+portfolio.update_market_prices({"AAPL": 185.0})
+portfolio.sell("AAPL", quantity=5, price=190.0)
+
+print(portfolio.total_equity)
+print(portfolio.get_portfolio_exposure())
+```
+
+## Decision Logging
+
+Record agent outputs, orchestrator decisions, and portfolio snapshots to SQLite:
+
+```python
+from decision_logging import DecisionLogger
+
+logger = DecisionLogger()
+logger.log_agent_output(
+    bar_date="2024-01-15",
+    ticker="AAPL",
+    agent_name="analyst",
+    output=analyst_signal,
+    latency_ms=42.0,
+)
+logger.log_decision(
+    bar_date="2024-01-15",
+    ticker="AAPL",
+    final_action="BUY",
+    weighted_score=0.72,
+    analyst_signal=analyst_signal,
+    risk_decision=risk_decision,
+    macro_regime=macro_regime,
+    execution_order=execution_order,
+    full_reasoning_chain={"steps": ["analyst BUY", "risk approved"]},
+)
+logger.log_portfolio(bar_date="2024-01-15", portfolio=portfolio)
+```
+
+The default decision log database is written to `data/cache/decisions.db`.
