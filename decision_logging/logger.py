@@ -30,6 +30,7 @@ class DecisionLogger:
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
+            self._migrate_decisions_reasoning_nullable(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS agent_logs (
@@ -56,7 +57,7 @@ class DecisionLogger:
                     risk_decision TEXT,
                     macro_regime TEXT,
                     execution_order TEXT,
-                    full_reasoning_chain TEXT NOT NULL
+                    full_reasoning_chain TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_decisions_lookup
@@ -76,6 +77,56 @@ class DecisionLogger:
                     ON portfolio_snapshots (bar_date);
                 """
             )
+
+    def _migrate_decisions_reasoning_nullable(
+        self,
+        conn: sqlite3.Connection,
+    ) -> None:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
+        ).fetchone()
+        if table_exists is None:
+            return
+
+        columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(decisions)")
+        }
+        reasoning_column = columns.get("full_reasoning_chain")
+        if reasoning_column is None or reasoning_column["notnull"] == 0:
+            return
+
+        conn.executescript(
+            """
+            ALTER TABLE decisions RENAME TO decisions_legacy;
+
+            CREATE TABLE decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                bar_date TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                final_action TEXT NOT NULL,
+                weighted_score REAL,
+                analyst_signal TEXT,
+                risk_decision TEXT,
+                macro_regime TEXT,
+                execution_order TEXT,
+                full_reasoning_chain TEXT
+            );
+
+            INSERT INTO decisions (
+                id, timestamp, bar_date, ticker, final_action, weighted_score,
+                analyst_signal, risk_decision, macro_regime, execution_order,
+                full_reasoning_chain
+            )
+            SELECT
+                id, timestamp, bar_date, ticker, final_action, weighted_score,
+                analyst_signal, risk_decision, macro_regime, execution_order,
+                full_reasoning_chain
+            FROM decisions_legacy;
+
+            DROP TABLE decisions_legacy;
+            """
+        )
 
     def log_agent_output(
         self,
@@ -142,7 +193,7 @@ class DecisionLogger:
                     _optional_json(risk_decision),
                     _optional_json(macro_regime),
                     _optional_json(execution_order),
-                    _to_json(full_reasoning_chain or {}),
+                    _optional_json(full_reasoning_chain),
                 ),
             )
             return int(cursor.lastrowid)
@@ -180,12 +231,22 @@ class DecisionLogger:
 
     def log_portfolio(self, *, bar_date: str | date | datetime, portfolio: Any) -> int:
         """Persist a snapshot from a Portfolio-like object."""
+        positions = {
+            symbol: {
+                "quantity": position.quantity,
+                "avg_cost": position.avg_cost,
+                "last_price": position.last_price,
+                "market_value": position.market_value,
+                "unrealized_pnl": position.unrealized_pnl,
+            }
+            for symbol, position in portfolio.positions.items()
+        }
         return self.log_portfolio_snapshot(
             bar_date=bar_date,
             cash=float(portfolio.get_cash()),
             total_value=float(portfolio.get_total_value()),
             drawdown_pct=float(portfolio.get_drawdown()),
-            positions=_positions_payload(portfolio),
+            positions=positions,
         )
 
     def get_agent_logs(
@@ -250,18 +311,6 @@ class DecisionLogger:
         with self.connect() as conn:
             return pd.read_sql_query(" ".join(query), conn, params=params)
 
-
-def _positions_payload(portfolio: Any) -> dict[str, dict[str, float]]:
-    return {
-        symbol: {
-            "quantity": position.quantity,
-            "avg_cost": position.avg_cost,
-            "last_price": position.last_price,
-            "market_value": position.market_value,
-            "unrealized_pnl": position.unrealized_pnl,
-        }
-        for symbol, position in portfolio.positions.items()
-    }
 
 
 def _to_json(value: Any) -> str:

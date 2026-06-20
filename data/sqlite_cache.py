@@ -153,12 +153,12 @@ class SQLiteCache:
         normalized = _canonicalize_frame(
             frame,
             {
-                "open": ("open", "Open"),
-                "high": ("high", "High"),
-                "low": ("low", "Low"),
-                "close": ("close", "Close"),
-                "adj_close": ("adj_close", "Adj Close", "Adj_Close", "adjclose"),
-                "volume": ("volume", "Volume"),
+                "open": ("open",),
+                "high": ("high",),
+                "low": ("low",),
+                "close": ("close",),
+                "adj_close": ("adj_close", "adjclose"),
+                "volume": ("volume",),
             },
         )
 
@@ -464,32 +464,6 @@ class SQLiteCache:
 
         with self.connect() as conn:
             return {metric: value for metric, value in conn.execute(query, params)}
-
-    def load_fundamentals(
-        self,
-        symbol: str,
-        source: str = "yfinance",
-    ) -> pd.DataFrame:
-        query = """
-            SELECT as_of_date, metric, value
-            FROM fundamentals
-            WHERE symbol = ? AND source = ?
-            ORDER BY as_of_date, metric
-        """
-        with self.connect() as conn:
-            frame = pd.read_sql_query(
-                query,
-                conn,
-                params=[_normalize_symbol(symbol), source],
-            )
-
-        if frame.empty:
-            return pd.DataFrame()
-
-        pivoted = frame.pivot(index="as_of_date", columns="metric", values="value")
-        pivoted.index = pd.to_datetime(pivoted.index)
-        pivoted.index.name = "as_of_date"
-        return pivoted.sort_index()
 
     def list_symbols(self) -> list[str]:
         return self._list_distinct("SELECT DISTINCT symbol FROM ohlcv ORDER BY symbol")

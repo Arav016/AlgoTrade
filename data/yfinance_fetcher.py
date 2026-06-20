@@ -49,16 +49,16 @@ def _normalize_frame(raw: pd.DataFrame) -> pd.DataFrame:
     return raw.apply(pd.to_numeric, errors="coerce")
 
 
-def _download_single(
-    symbol: str,
+def _download(
+    symbols: list[str],
     start: str,
     end: str | None,
     interval: str,
 ) -> pd.DataFrame:
-    
+    """Download one or more symbols through the single Yahoo request path."""
     try:
-        raw = yf.download(
-            symbol,
+        return yf.download(
+            symbols,
             start=start,
             end=end,
             interval=interval,
@@ -66,77 +66,64 @@ def _download_single(
             progress=False,
             threads=False,
         )
-    except Exception as exc:         
-        log.error("yf.download failed for %s: %s", symbol, exc)
+    except Exception as exc:
+        log.error("yf.download failed for %s: %s", ", ".join(symbols), exc)
         return pd.DataFrame()
 
-    return raw
+
+def _extract_symbol(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Extract a symbol from Yahoo's single- or multi-symbol column layout."""
+    if not isinstance(raw.columns, pd.MultiIndex):
+        return raw.copy()
+
+    for level in range(raw.columns.nlevels):
+        if symbol in raw.columns.get_level_values(level):
+            return raw.xs(symbol, axis=1, level=level)
+
+    log.warning("Symbol %s not found in download result.", symbol)
+    return pd.DataFrame()
 
 
-def _extract_symbol_from_batch(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
-    
-    try:
-        # level=1 is the ticker level; level=0 is the field (Open, Close)
-        return raw.xs(symbol, axis=1, level=1)
-    except KeyError:
-        log.warning("Symbol %s not found in batch download result.", symbol)
-        return pd.DataFrame()
-
-def fetch_ohlcv(symbol: str,start: str,end: str | None = None,interval: str = "1d") -> pd.DataFrame:
-    
-    symbol = symbol.upper()
-    raw = _download_single(symbol, start, end, interval)
-
-    if raw.empty:
-        log.warning("fetch_ohlcv: no data returned for %s.", symbol)
-        return pd.DataFrame()
-
-    return _normalize_frame(raw)
-
-
-def fetch_many(symbols: Iterable[str],start: str,end: str | None = None,interval: str = "1d") -> dict[str, pd.DataFrame]:
-
-    symbol_list = [s.upper() for s in symbols]
-
+def fetch_many(
+    symbols: Iterable[str],
+    start: str,
+    end: str | None = None,
+    interval: str = "1d",
+) -> dict[str, pd.DataFrame]:
+    """Fetch and normalize one or more OHLCV symbols in a single request."""
+    symbol_list = list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols))
+    symbol_list = [symbol for symbol in symbol_list if symbol]
     if not symbol_list:
         return {}
 
-    
-    if len(symbol_list) == 1:
-        sym = symbol_list[0]
-        frame = fetch_ohlcv(sym, start, end, interval)
-        return {sym: frame} if not frame.empty else {}
-
-    # Batch download
-    try:
-        raw = yf.download(
-            symbol_list,
-            start=start,
-            end=end,
-            interval=interval,
-            auto_adjust=False,
-            progress=False,
-            threads=False,    
-        )
-    except Exception as exc:
-        log.error("Batch yf.download failed: %s", exc)
-        return {}
-
+    raw = _download(symbol_list, start, end, interval)
     if raw.empty:
-        log.warning("fetch_many: batch download returned no data.")
+        log.warning("No OHLCV data returned for: %s", ", ".join(symbol_list))
         return {}
 
     result: dict[str, pd.DataFrame] = {}
     for symbol in symbol_list:
-
-        slice_ = _extract_symbol_from_batch(raw, symbol)
-        if slice_.empty:
+        frame = _extract_symbol(raw, symbol)
+        if frame.empty:
             continue
-        normalized = _normalize_frame(slice_)
+        normalized = _normalize_frame(frame)
         if not normalized.empty:
             result[symbol] = normalized
-
     return result
+
+
+def fetch_ohlcv(
+    symbol: str,
+    start: str,
+    end: str | None = None,
+    interval: str = "1d",
+) -> pd.DataFrame:
+    """Fetch one symbol through the shared multi-symbol download path."""
+    symbol_key = str(symbol).strip().upper()
+    return fetch_many([symbol_key], start, end, interval).get(
+        symbol_key,
+        pd.DataFrame(),
+    )
 
 
 def get_ohlcv_cached(
@@ -145,17 +132,23 @@ def get_ohlcv_cached(
     end: str,
     interval: str = "1d",
     cache: SQLiteCache | None = None,
+    null_threshold: float = 0.05,
 ) -> pd.DataFrame:
-    """Load OHLCV from cache when coverage exists, otherwise fetch and cache it."""
+    """Return validated OHLCV from cache or Yahoo, caching fresh data."""
     symbol = symbol.upper()
     cache_end = _cache_end_for_yahoo_end(end, interval)
     if cache is not None and cache.has_ohlcv(symbol, start, cache_end, interval):
-        return cache.load_ohlcv(symbol, start, cache_end, interval)
+        cached = cache.load_ohlcv(symbol, start, cache_end, interval)
+        return validate_ohlcv(symbol, cached, null_threshold=null_threshold).dropna()
 
     frame = fetch_ohlcv(symbol, start, end, interval)
-    if cache is not None and not frame.empty:
-        cache.upsert_ohlcv(symbol, frame, interval=interval)
-    return frame
+    if frame.empty:
+        return frame
+
+    clean = validate_ohlcv(symbol, frame, null_threshold=null_threshold).dropna()
+    if cache is not None:
+        cache.upsert_ohlcv(symbol, clean, interval=interval)
+    return clean
 
 
 def _cache_end_for_yahoo_end(end: str, interval: str) -> str:
@@ -217,6 +210,18 @@ def fetch_fundamentals(symbol: str) -> dict:
         log.error("fetch_fundamentals failed for %s: %s", symbol, exc)
         return {}
 
+    earnings_timestamp = info.get("earningsTimestamp")
+    earnings_date = (
+        pd.to_datetime(earnings_timestamp, unit="s", utc=True)
+        if earnings_timestamp
+        else None
+    )
+    earnings_in_days = (
+        (earnings_date.normalize() - pd.Timestamp.now(tz="UTC").normalize()).days
+        if earnings_date is not None
+        else None
+    )
+
     return {
         "pe_ratio":        info.get("trailingPE"),
         "forward_pe":      info.get("forwardPE"),
@@ -231,6 +236,8 @@ def fetch_fundamentals(symbol: str) -> dict:
         "week_52_low":     info.get("fiftyTwoWeekLow"),
         "analyst_target":  info.get("targetMeanPrice"),
         "short_float_pct": info.get("shortPercentOfFloat"),
+        "next_earnings_date": earnings_timestamp,
+        "earnings_in_days": earnings_in_days,
     }
 
 def validate_ohlcv(symbol: str,frame: pd.DataFrame,null_threshold: float = 0.05,) -> pd.DataFrame:

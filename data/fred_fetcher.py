@@ -19,6 +19,24 @@ except ModuleNotFoundError:
 
 log = logging.getLogger(__name__)
 
+__all__ = [
+    "DEFAULT_MACRO_SERIES",
+    "DEFAULT_MAX_MACRO_GAP_DAYS",
+    "MIN_MACRO_SERIES",
+    "DEFAULT_SERIES_DESCRIPTIONS",
+    "FredFetchError",
+    "FredFetchOptions",
+    "build_fred_client",
+    "cache_macro_series",
+    "fetch_macro_series",
+    "fetch_many_macro_series",
+    "get_macro_series_cached",
+    "get_many_macro_series_cached",
+    "macro_series_to_frame",
+    "resample_to_daily",
+    "validate_macro_series",
+]
+
 MIN_MACRO_SERIES = 5
 DEFAULT_MAX_MACRO_GAP_DAYS = 370
 DEFAULT_MACRO_SERIES: tuple[str, ...] = (
@@ -107,22 +125,16 @@ def fetch_macro_series(
     as_of_date: str | None = None,
     drop_missing: bool = True,
 ) -> pd.Series:
-    """Fetch and clean one FRED series.
-
-    This is a convenience wrapper around ``fetch_many_macro_series`` for tools
-    that only need one macro input.
-    """
-    series_by_id = fetch_many_macro_series(
-        [series_id],
+    """Fetch and clean one FRED series."""
+    normalized_id = _normalize_series_id(series_id)
+    options = FredFetchOptions.from_inputs(
         start=start,
         end=end,
-        api_key=api_key,
-        fred=fred,
         as_of_date=as_of_date,
         drop_missing=drop_missing,
-        minimum_series=1,
     )
-    return series_by_id[_normalize_series_id(series_id)]
+    client = fred or build_fred_client(api_key)
+    return _fetch_one_series(client, normalized_id, options)
 
 
 def fetch_many_macro_series(
@@ -150,19 +162,13 @@ def fetch_many_macro_series(
         as_of_date=as_of_date,
         drop_missing=drop_missing,
     )
-    client = fred or build_fred_client(api_key)
-    fetched: dict[str, pd.Series] = {}
-    failures: dict[str, str] = {}
-
-    for series_id in normalized_ids:
-        try:
-            fetched[series_id] = _fetch_one_series(client, series_id, options)
-        except FredFetchError as exc:
-            if not skip_errors:
-                raise
-            failures[series_id] = str(exc)
-            log.error("%s", exc)
-
+    fetched, failures = _fetch_normalized_macro_series(
+        normalized_ids,
+        options=options,
+        fred=fred,
+        api_key=api_key,
+        skip_errors=skip_errors,
+    )
     _require_minimum_count(
         actual=len(fetched),
         minimum=minimum_series,
@@ -173,7 +179,7 @@ def fetch_many_macro_series(
 
 
 def macro_series_to_frame(series_by_id: Mapping[str, pd.Series]) -> pd.DataFrame:
-    """Join macro series and forward-fill values to a daily calendar."""
+    """Outer-join mixed-frequency macro series without filling missing values."""
     if not series_by_id:
         raise ValueError("series_by_id cannot be empty.")
 
@@ -181,7 +187,7 @@ def macro_series_to_frame(series_by_id: Mapping[str, pd.Series]) -> pd.DataFrame
         {_normalize_series_id(series_id): series for series_id, series in series_by_id.items()}
     ).sort_index()
     frame.index.name = "date"
-    return resample_to_daily(frame)
+    return frame
 
 
 def resample_to_daily(
@@ -189,7 +195,7 @@ def resample_to_daily(
     *,
     start: str | None = None,
     end: str | None = None,
-    freq: str = "D",
+    freq: str = "B",
 ) -> pd.DataFrame:
     """Forward-fill mixed-frequency FRED data onto a daily calendar.
 
@@ -306,34 +312,32 @@ def get_macro_series_cached(
 ) -> pd.Series:
     """Load one FRED series from cache when coverage exists, otherwise fetch it."""
     normalized_id = _normalize_series_id(series_id)
-    normalized_as_of = _normalize_date(as_of_date, "as_of_date")
+    options = FredFetchOptions.from_inputs(
+        start=start,
+        end=end,
+        as_of_date=as_of_date,
+        drop_missing=drop_missing,
+    )
     if cache is not None and cache.has_macro_series(
         normalized_id,
-        start,
-        end,
-        vintage_date=normalized_as_of,
+        options.start,
+        options.end,
+        vintage_date=options.as_of_date,
     ):
         return cache.load_macro_series(
             normalized_id,
-            start,
-            end,
-            vintage_date=normalized_as_of,
+            options.start,
+            options.end,
+            vintage_date=options.as_of_date,
         )
 
-    series = fetch_macro_series(
-        normalized_id,
-        start=start,
-        end=end,
-        fred=fred,
-        api_key=api_key,
-        as_of_date=normalized_as_of,
-        drop_missing=drop_missing,
-    )
+    client = fred or build_fred_client(api_key)
+    series = _fetch_one_series(client, normalized_id, options)
     if cache is not None:
         cache.upsert_macro_series(
             normalized_id,
             series,
-            vintage_date=normalized_as_of,
+            vintage_date=options.as_of_date,
         )
     return series
 
@@ -358,60 +362,96 @@ def get_many_macro_series_cached(
         minimum=minimum_series,
         item_name="unique macro series",
     )
+    options = FredFetchOptions.from_inputs(
+        start=start,
+        end=end,
+        as_of_date=as_of_date,
+        drop_missing=drop_missing,
+    )
 
-    if cache is None or start is None or end is None:
-        return fetch_many_macro_series(
+    if cache is None or options.start is None or options.end is None:
+        fetched, fetch_failures = _fetch_normalized_macro_series(
             normalized_ids,
-            start=start,
-            end=end,
+            options=options,
             api_key=api_key,
             fred=fred,
-            as_of_date=as_of_date,
-            drop_missing=drop_missing,
             skip_errors=skip_errors,
-            minimum_series=minimum_series,
         )
+        _require_minimum_count(
+            actual=len(fetched),
+            minimum=minimum_series,
+            item_name="successfully fetched macro series",
+            failures=fetch_failures,
+        )
+        return fetched
 
-    normalized_as_of = _normalize_date(as_of_date, "as_of_date")
     fetched: dict[str, pd.Series] = {}
     missing_ids: list[str] = []
     for series_id in normalized_ids:
         if cache.has_macro_series(
             series_id,
-            start,
-            end,
-            vintage_date=normalized_as_of,
+            options.start,
+            options.end,
+            vintage_date=options.as_of_date,
         ):
             fetched[series_id] = cache.load_macro_series(
                 series_id,
-                start,
-                end,
-                vintage_date=normalized_as_of,
+                options.start,
+                options.end,
+                vintage_date=options.as_of_date,
             )
         else:
             missing_ids.append(series_id)
 
+    fetch_failures: dict[str, str] = {}
     if missing_ids:
-        fresh = fetch_many_macro_series(
+        fresh, fetch_failures = _fetch_normalized_macro_series(
             missing_ids,
-            start=start,
-            end=end,
+            options=options,
             api_key=api_key,
             fred=fred,
-            as_of_date=normalized_as_of,
-            drop_missing=drop_missing,
             skip_errors=skip_errors,
-            minimum_series=1,
         )
-        cache_macro_series(cache, fresh, vintage_date=normalized_as_of)
+        cache_macro_series(cache, fresh, vintage_date=options.as_of_date)
         fetched.update(fresh)
 
     _require_minimum_count(
         actual=len(fetched),
         minimum=minimum_series,
         item_name="available macro series",
+        failures=fetch_failures,
     )
-    return {series_id: fetched[series_id] for series_id in normalized_ids if series_id in fetched}
+    return {
+        series_id: fetched[series_id]
+        for series_id in normalized_ids
+        if series_id in fetched
+    }
+
+
+def _fetch_normalized_macro_series(
+    series_ids: tuple[str, ...] | list[str],
+    *,
+    options: FredFetchOptions,
+    api_key: str | None = None,
+    fred: Fred | None = None,
+    skip_errors: bool = False,
+) -> tuple[dict[str, pd.Series], dict[str, str]]:
+    """Fetch already-normalized IDs without applying batch policy checks."""
+    client = fred or build_fred_client(api_key)
+    fetched: dict[str, pd.Series] = {}
+    failures: dict[str, str] = {}
+
+    for series_id in series_ids:
+        try:
+            fetched[series_id] = _fetch_one_series(client, series_id, options)
+        except FredFetchError as exc:
+            if not skip_errors:
+                raise
+            failures[series_id] = str(exc)
+            log.error("%s", exc)
+
+    return fetched, failures
+
 
 def _fetch_one_series(
     client: Fred,

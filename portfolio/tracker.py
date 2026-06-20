@@ -240,12 +240,6 @@ class Portfolio:
     def get_drawdown(self) -> float:
         return self.current_drawdown
 
-    def get_unrealized_pnl(self) -> float:
-        return self.unrealized_pnl
-
-    def get_realized_pnl(self) -> float:
-        return self.realized_pnl
-
     def get_cash(self) -> float:
         return self.cash
 
@@ -268,13 +262,57 @@ class Portfolio:
         frame["timestamp"] = pd.to_datetime(frame["timestamp"])
         return frame
 
-    def get_portfolio_exposure(self) -> dict[str, float]:
-        equity = self.total_equity
-        if equity <= 0:
-            return {symbol: 0.0 for symbol in self.positions}
+    def get_returns_series(self, frequency: str | None = "B") -> pd.Series:
+        """Return percentage returns suitable for quantstats.
+
+        Multiple snapshots at the same timestamp are collapsed to the final
+        portfolio state. By default, values are aligned to business days and
+        carried forward across days without a new snapshot.
+        """
+        curve = self.get_equity_curve()
+        if len(curve) < 2:
+            return pd.Series(dtype="float64", name="returns")
+
+        equity = curve.set_index("timestamp")["total_equity"].sort_index()
+        equity = equity.groupby(level=0).last()
+        if frequency is not None:
+            equity = equity.resample(frequency).last().ffill()
+
+        returns = equity.pct_change(fill_method=None)
+        returns = returns.replace([float("inf"), float("-inf")], pd.NA).dropna()
+        returns.name = "returns"
+        return returns.astype("float64")
+
+    def get_trade_stats(self) -> dict[str, int | float | None]:
+        """Return realized trade metrics from sell executions."""
+        realized_trades = [
+            trade.realized_pnl for trade in self.trade_history if trade.side == "SELL"
+        ]
+        wins = [pnl for pnl in realized_trades if pnl > 0]
+        losses = [pnl for pnl in realized_trades if pnl < 0]
+        breakeven_count = len(realized_trades) - len(wins) - len(losses)
+        trade_count = len(realized_trades)
+        gross_profit = sum(wins)
+        gross_loss = abs(sum(losses))
+
         return {
-            symbol: position.market_value / equity
-            for symbol, position in self.positions.items()
+            "total_trades": trade_count,
+            "winning_trades": len(wins),
+            "losing_trades": len(losses),
+            "breakeven_trades": breakeven_count,
+            "win_rate": len(wins) / trade_count if trade_count else 0.0,
+            "win_rate_pct": 100.0 * len(wins) / trade_count if trade_count else 0.0,
+            "net_realized_pnl": sum(realized_trades),
+            "gross_profit": gross_profit,
+            "gross_loss": gross_loss,
+            "profit_factor": gross_profit / gross_loss if gross_loss else None,
+            "average_trade_pnl": (
+                sum(realized_trades) / trade_count if trade_count else 0.0
+            ),
+            "average_win": sum(wins) / len(wins) if wins else 0.0,
+            "average_loss": sum(losses) / len(losses) if losses else 0.0,
+            "largest_win": max(wins, default=0.0),
+            "largest_loss": min(losses, default=0.0),
         }
 
     def _record_equity(self, timestamp: datetime | None = None) -> None:
