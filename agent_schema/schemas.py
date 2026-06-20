@@ -1,17 +1,55 @@
 from __future__ import annotations
+from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
+
+
+class TechnicalIndicators(BaseModel):
+    rsi_14: float
+    macd: float
+    macd_signal: float
+    macd_histogram: float
+    bollinger_middle: float
+    bollinger_upper: float
+    bollinger_lower: float
+    bollinger_width: float
+    ema_20: float
+    ema_50: float
+    atr_14: float
+    obv: float
+    volume_sma_20: float
+
+
+class MarketSnapshot(BaseModel):
+    symbol: str
+    timestamp: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    adj_close: float | None = None
+    volume: float
+    return_1d: float
+    return_5d: float
+    indicators: TechnicalIndicators
+
+
+class AnalystEvidence(BaseModel):
+    category: Literal["technical", "earnings", "fundamental", "macro"]
+    observation: str
+    implication: str
+
 
 class AnalystSignal(BaseModel):
     agent_role: Literal["analyst"] = Field(default="analyst", frozen=True)
     signal: Literal["BUY", "SELL", "HOLD"]
-    confidence: float  
-    thesis: str  
+    confidence: float = Field(ge=0.0, le=1.0)
+    thesis: str
     catalyst: str
     invalidation_condition: str
-    target_price: float | None
-    timeframe_days: int
-    supporting_evidence: list[dict] | None = None
+    target_price: float | None = Field(default=None, gt=0)
+    timeframe_days: int = Field(ge=1)
+    supporting_evidence: list[AnalystEvidence] = Field(min_length=1)
 
 class RiskDecision(BaseModel):
     agent_role: Literal["risk_manager"] = Field(default="risk_manager", frozen=True)

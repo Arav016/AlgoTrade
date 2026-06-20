@@ -3,3 +3,4 @@ pandas
 fredapi
 python-dotenv
 pydantic
+openai
