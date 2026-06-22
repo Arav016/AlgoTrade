@@ -42,6 +42,11 @@ HOLD is the correct output for most bars.
 BUY or SELL requires all five steps to produce a coherent,
 specific, non-generic argument. Vague reasoning → HOLD.
 
+MACRO CONFIDENCE GATE
+Read analyst_buy_threshold directly from the supplied MacroRegime.
+Do not derive a separate threshold from the regime label.
+You may output BUY only when your confidence is greater than or equal
+to analyst_buy_threshold. Otherwise output HOLD.
 Your output must be valid JSON matching the schema exactly.
 No preamble. No explanation outside the JSON fields.
 """

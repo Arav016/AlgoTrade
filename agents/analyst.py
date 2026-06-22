@@ -9,7 +9,12 @@ from typing import Any
 import pandas as pd
 from pydantic import BaseModel
 
-from agent_schema import AnalystSignal, MacroRegime, MarketSnapshot
+from agent_schema import (
+    AnalystEvidence,
+    AnalystSignal,
+    MacroRegime,
+    MarketSnapshot,
+)
 from analysis import compute_market_snapshot
 from data.yfinance_fetcher import fetch_earnings, fetch_fundamentals
 
@@ -50,7 +55,38 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
             fundamentals,
             macro_regime,
         )
-        return self.run(context)
+        signal = self.run(context)
+        return self._apply_macro_confidence_gate(signal, macro_regime)
+
+    def _apply_macro_confidence_gate(
+        self,
+        signal: AnalystSignal,
+        macro_regime: MacroRegime,
+    ) -> AnalystSignal:
+        threshold = macro_regime.analyst_buy_threshold
+        if signal.signal != "BUY" or signal.confidence >= threshold:
+            return signal
+
+        evidence = list(signal.supporting_evidence)
+        evidence.append(
+            AnalystEvidence(
+                category="macro",
+                observation=(
+                    f"Analyst confidence {signal.confidence:.2f} is below the "
+                    f"macro BUY threshold {threshold:.2f}."
+                ),
+                implication="The BUY is downgraded to HOLD.",
+            )
+        )
+        return signal.model_copy(
+            update={
+                "signal": "HOLD",
+                "thesis": (
+                    f"Macro confidence gate blocked BUY: {signal.thesis}"
+                ),
+                "supporting_evidence": evidence,
+            }
+        )
 
     def analyze_symbol(
         self,

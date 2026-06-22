@@ -1,5 +1,5 @@
 from __future__ import annotations
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
@@ -69,13 +69,23 @@ class RiskDecision(BaseModel):
             raise ValueError("size_adjustment must be 0.0 when approved=False")
         return self
 
+
 class MacroRegime(BaseModel):
     agent_role: Literal["macro_watcher"] = Field(default="macro_watcher", frozen=True)
+    as_of_date: date
     regime: Literal["RISK_ON", "RISK_OFF", "UNCERTAIN"]
-    confidence: float
+    confidence: float = Field(ge=0.0, le=1.0)
+    cycle_stage: Literal["expansion", "peak", "contraction", "trough"]
+    fed_stance: Literal["hawkish", "neutral", "dovish"]
+    analyst_buy_threshold: float = Field(ge=0.0, le=1.0)
+    warning_count: int = Field(ge=0)
+    warning_signals: list[str]
+    supportive_signals: list[str]
+    metrics: dict[str, float]
     reasoning: str
     sectors_to_favor: list[str]
     sectors_to_avoid: list[str]
+
 
 class ExecutionOrder(BaseModel):
     agent_role: Literal["execution"] = Field(default="execution", frozen=True)

@@ -7,3 +7,6 @@ data/cache/
 *.db
 *.sqlite
 *.sqlite3
+
+tests/
+.tests/
