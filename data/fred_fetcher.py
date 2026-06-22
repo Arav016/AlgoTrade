@@ -80,7 +80,6 @@ class FredFetchOptions:
     @classmethod
     def from_inputs(
         cls,
-        *,
         start: str | None,
         end: str | None,
         as_of_date: str | None,
@@ -121,7 +120,6 @@ def fetch_macro_series(
     end: str | None = None,
     fred: Fred | None = None,
     api_key: str | None = None,
-    *,
     as_of_date: str | None = None,
     drop_missing: bool = True,
 ) -> pd.Series:
@@ -143,7 +141,6 @@ def fetch_many_macro_series(
     end: str | None = None,
     api_key: str | None = None,
     fred: Fred | None = None,
-    *,
     as_of_date: str | None = None,
     drop_missing: bool = True,
     skip_errors: bool = False,
@@ -192,7 +189,6 @@ def macro_series_to_frame(series_by_id: Mapping[str, pd.Series]) -> pd.DataFrame
 
 def resample_to_daily(
     frame: pd.DataFrame,
-    *,
     start: str | None = None,
     end: str | None = None,
     freq: str = "B",
@@ -229,7 +225,6 @@ def resample_to_daily(
 def validate_macro_series(
     series_id: str,
     series: pd.Series,
-    *,
     min_observations: int = 2,
     null_threshold: float = 0.20,
     max_gap_days: int = DEFAULT_MAX_MACRO_GAP_DAYS,
@@ -284,7 +279,6 @@ def validate_macro_series(
 def cache_macro_series(
     cache: SQLiteCache,
     series_by_id: Mapping[str, pd.Series],
-    *,
     vintage_date: str | None = None,
 ) -> dict[str, int]:
     """Persist fetched FRED series and return row counts by series ID."""
@@ -306,7 +300,6 @@ def get_macro_series_cached(
     cache: SQLiteCache | None = None,
     fred: Fred | None = None,
     api_key: str | None = None,
-    *,
     as_of_date: str | None = None,
     drop_missing: bool = True,
 ) -> pd.Series:
@@ -349,7 +342,6 @@ def get_many_macro_series_cached(
     cache: SQLiteCache | None = None,
     fred: Fred | None = None,
     api_key: str | None = None,
-    *,
     as_of_date: str | None = None,
     drop_missing: bool = True,
     skip_errors: bool = False,
@@ -430,7 +422,6 @@ def get_many_macro_series_cached(
 
 def _fetch_normalized_macro_series(
     series_ids: tuple[str, ...] | list[str],
-    *,
     options: FredFetchOptions,
     api_key: str | None = None,
     fred: Fred | None = None,
@@ -540,7 +531,6 @@ def _normalize_date(value: str | None, field_name: str) -> str | None:
 
 
 def _require_minimum_count(
-    *,
     actual: int,
     minimum: int,
     item_name: str,

@@ -130,7 +130,6 @@ class DecisionLogger:
 
     def log_agent_output(
         self,
-        *,
         bar_date: str | date | datetime,
         ticker: str,
         agent_name: str,
@@ -160,7 +159,6 @@ class DecisionLogger:
 
     def log_decision(
         self,
-        *,
         bar_date: str | date | datetime,
         ticker: str,
         final_action: str,
@@ -200,7 +198,6 @@ class DecisionLogger:
 
     def log_portfolio_snapshot(
         self,
-        *,
         bar_date: str | date | datetime,
         cash: float,
         total_value: float,
@@ -229,15 +226,15 @@ class DecisionLogger:
             )
             return int(cursor.lastrowid)
 
-    def log_portfolio(self, *, bar_date: str | date | datetime, portfolio: Any) -> int:
+    def log_portfolio(self, bar_date: str | date | datetime, portfolio: Any) -> int:
         """Persist a snapshot from a Portfolio-like object."""
         positions = {
             symbol: {
                 "quantity": position.quantity,
                 "avg_cost": position.avg_cost,
                 "last_price": position.last_price,
-                "market_value": position.market_value,
-                "unrealized_pnl": position.unrealized_pnl,
+                "market_value": position.market_value(),
+                "unrealized_pnl": position.unrealized_pnl(),
             }
             for symbol, position in portfolio.positions.items()
         }
@@ -251,7 +248,6 @@ class DecisionLogger:
 
     def get_agent_logs(
         self,
-        *,
         ticker: str | None = None,
         agent_name: str | None = None,
         start: str | date | datetime | None = None,
@@ -267,7 +263,6 @@ class DecisionLogger:
 
     def get_decisions(
         self,
-        *,
         ticker: str | None = None,
         start: str | date | datetime | None = None,
         end: str | date | datetime | None = None,
@@ -276,7 +271,6 @@ class DecisionLogger:
 
     def get_portfolio_snapshots(
         self,
-        *,
         start: str | date | datetime | None = None,
         end: str | date | datetime | None = None,
     ) -> pd.DataFrame:
@@ -285,7 +279,6 @@ class DecisionLogger:
     def _read_table(
         self,
         table: str,
-        *,
         ticker: str | None = None,
         agent_name: str | None = None,
         start: str | date | datetime | None = None,

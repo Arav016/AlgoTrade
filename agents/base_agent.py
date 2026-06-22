@@ -20,7 +20,6 @@ class BaseAgent(Generic[OutputT]):
 
     def __init__(
         self,
-        *,
         output_model: type[OutputT],
         system_prompt: str,
         model: str | None = None,
@@ -33,7 +32,6 @@ class BaseAgent(Generic[OutputT]):
         self._client = client
         self.last_latency_ms: float | None = None
 
-    @property
     def client(self) -> Any:
         if self._client is None:
             try:
@@ -53,7 +51,7 @@ class BaseAgent(Generic[OutputT]):
 
         started = perf_counter()
         try:
-            response = self.client.responses.parse(
+            response = self.client().responses.parse(
                 model=self.model,
                 input=[
                     {"role": "system", "content": self.system_prompt},

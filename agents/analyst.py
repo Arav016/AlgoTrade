@@ -22,7 +22,6 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
 
     def __init__(
         self,
-        *,
         model: str | None = None,
         client: Any | None = None,
         earnings_limit: int = 8,
@@ -58,7 +57,6 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         symbol: str,
         ohlcv: pd.DataFrame,
         macro_regime: MacroRegime,
-        *,
         earnings_history: pd.DataFrame | None = None,
         fundamentals: Mapping[str, Any] | None = None,
     ) -> AnalystSignal:

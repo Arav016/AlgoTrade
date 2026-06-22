@@ -13,11 +13,13 @@ class TechnicalIndicators(BaseModel):
     bollinger_upper: float
     bollinger_lower: float
     bollinger_width: float
+    bb_pct: float
     ema_20: float
     ema_50: float
     atr_14: float
     obv: float
     volume_sma_20: float
+    volume_ratio: float
 
 
 class MarketSnapshot(BaseModel):

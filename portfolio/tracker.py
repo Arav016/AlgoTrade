@@ -16,17 +16,14 @@ class Position:
     avg_cost: float
     last_price: float
 
-    @property
     def market_value(self) -> float:
         return self.quantity * self.last_price
 
-    @property
     def cost_basis(self) -> float:
         return self.quantity * self.avg_cost
 
-    @property
     def unrealized_pnl(self) -> float:
-        return self.market_value - self.cost_basis
+        return self.market_value() - self.cost_basis()
 
 
 @dataclass(frozen=True)
@@ -65,22 +62,18 @@ class Portfolio:
         self.peak_equity = self.cash
         self._record_equity(timestamp=_utc_now())
 
-    @property
     def market_value(self) -> float:
-        return sum(position.market_value for position in self.positions.values())
+        return sum(position.market_value() for position in self.positions.values())
 
-    @property
     def unrealized_pnl(self) -> float:
-        return sum(position.unrealized_pnl for position in self.positions.values())
+        return sum(position.unrealized_pnl() for position in self.positions.values())
 
-    @property
     def total_equity(self) -> float:
-        return self.cash + self.market_value
+        return self.cash + self.market_value()
 
     def update_market_prices(
         self,
         prices: Mapping[str, float],
-        *,
         timestamp: datetime | None = None,
     ) -> float:
         """Mark open positions to latest market prices and return total equity."""
@@ -91,14 +84,13 @@ class Portfolio:
             self.positions[symbol_key].last_price = _positive_float(price, "price")
 
         self._record_equity(timestamp=timestamp)
-        return self.total_equity
+        return self.total_equity()
 
     def buy(
         self,
         symbol: str,
         quantity: float,
         price: float,
-        *,
         commission: float = 0.0,
         timestamp: datetime | None = None,
         notes: str = "",
@@ -126,7 +118,7 @@ class Portfolio:
                 last_price=price,
             )
         else:
-            total_basis = position.cost_basis + gross_cost + commission
+            total_basis = position.cost_basis() + gross_cost + commission
             position.quantity += quantity
             position.avg_cost = total_basis / position.quantity
             position.last_price = price
@@ -152,7 +144,6 @@ class Portfolio:
         symbol: str,
         quantity: float,
         price: float,
-        *,
         commission: float = 0.0,
         timestamp: datetime | None = None,
         notes: str = "",
@@ -203,7 +194,6 @@ class Portfolio:
         self,
         symbol: str,
         price: float | None = None,
-        *,
         commission: float = 0.0,
         timestamp: datetime | None = None,
         notes: str = "",
@@ -225,17 +215,17 @@ class Portfolio:
         )
 
     def get_position_pct(self, symbol: str) -> float:
-        equity = self.total_equity
+        equity = self.total_equity()
         if equity <= 0:
             return 0.0
 
         position = self.positions.get(_normalize_symbol(symbol))
         if position is None:
             return 0.0
-        return position.market_value / equity
+        return position.market_value() / equity
 
     def get_total_value(self) -> float:
-        return self.total_equity
+        return self.total_equity()
 
     def get_drawdown(self) -> float:
         return self.current_drawdown
@@ -316,7 +306,7 @@ class Portfolio:
         }
 
     def _record_equity(self, timestamp: datetime | None = None) -> None:
-        total_equity = self.total_equity
+        total_equity = self.total_equity()
         self.peak_equity = max(self.peak_equity, total_equity)
         self.current_drawdown = (
             0.0
@@ -327,10 +317,10 @@ class Portfolio:
             {
                 "timestamp": timestamp or _utc_now(),
                 "cash": self.cash,
-                "market_value": self.market_value,
+                "market_value": self.market_value(),
                 "total_equity": total_equity,
                 "realized_pnl": self.realized_pnl,
-                "unrealized_pnl": self.unrealized_pnl,
+                "unrealized_pnl": self.unrealized_pnl(),
                 "peak_equity": self.peak_equity,
                 "current_drawdown": self.current_drawdown,
             }

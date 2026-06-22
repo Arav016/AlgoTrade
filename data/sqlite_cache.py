@@ -539,7 +539,6 @@ class SQLiteCache:
 
     def _has_date_range(
         self,
-        *,
         table: str,
         id_column: str,
         id_value: str,
@@ -577,7 +576,6 @@ def _append_date_bounds(
     params: list[str],
     start: str | None,
     end: str | None,
-    *,
     date_only: bool = False,
 ) -> None:
     if start:
