@@ -92,15 +92,21 @@ class MacroRegime(BaseModel):
 class ExecutionOrder(BaseModel):
     agent_role: Literal["execution"] = Field(default="execution", frozen=True)
     action: Literal["BUY", "SELL", "HOLD"]
-    quantity: float
+    quantity: float = Field(ge=0.0)
     order_type: Literal["market", "limit"]
-    limit_price: float | None
+    limit_price: float | None = Field(default=None, gt=0)
     sizing_rationale: str
     timing_notes: str
     simulation_mode: bool = True
 
     @model_validator(mode="after")
-    def validate_limit_price(self) -> ExecutionOrder:
+    def validate_order_shape(self) -> ExecutionOrder:
+        if self.action == "HOLD" and self.quantity != 0.0:
+            raise ValueError("quantity must be 0.0 when action is HOLD")
+        if self.action != "HOLD" and self.quantity <= 0.0:
+            raise ValueError("quantity must be positive for BUY or SELL orders")
         if self.order_type == "limit" and self.limit_price is None:
             raise ValueError("limit_price is required when order_type is 'limit'")
+        if self.order_type == "market" and self.limit_price is not None:
+            raise ValueError("limit_price must be None when order_type is 'market'")
         return self
