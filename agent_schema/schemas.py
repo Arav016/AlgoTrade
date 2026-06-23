@@ -56,7 +56,7 @@ class AnalystSignal(BaseModel):
 class RiskDecision(BaseModel):
     agent_role: Literal["risk_manager"] = Field(default="risk_manager", frozen=True)
     approved: bool
-    size_adjustment: float  
+    size_adjustment: Literal[0.0, 0.3, 0.5, 1.0]
     reasoning: str
     stress_scenario: str
     veto_reason: str | None
@@ -67,6 +67,8 @@ class RiskDecision(BaseModel):
             raise ValueError("veto_reason is required when approved=False")
         if not self.approved and self.size_adjustment != 0.0:
             raise ValueError("size_adjustment must be 0.0 when approved=False")
+        if self.approved and self.veto_reason:
+            raise ValueError("veto_reason must be None when approved=True")
         return self
 
 
