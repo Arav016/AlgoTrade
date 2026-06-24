@@ -75,6 +75,18 @@ class DecisionLogger:
 
                 CREATE INDEX IF NOT EXISTS idx_portfolio_snapshots_bar_date
                     ON portfolio_snapshots (bar_date);
+
+                CREATE TABLE IF NOT EXISTS agent_weight_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    bar_date TEXT NOT NULL,
+                    weights_json TEXT NOT NULL,
+                    accuracies_json TEXT,
+                    update_reason TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_agent_weight_logs_bar_date
+                    ON agent_weight_logs (bar_date);
                 """
             )
 
@@ -196,6 +208,33 @@ class DecisionLogger:
             )
             return int(cursor.lastrowid)
 
+    def log_agent_weights(
+        self,
+        bar_date: str | date | datetime,
+        weights: Any,
+        accuracies: Any = None,
+        update_reason: str | None = None,
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Persist orchestrator agent-weight evolution."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO agent_weight_logs (
+                    timestamp, bar_date, weights_json, accuracies_json, update_reason
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    _timestamp_key(timestamp),
+                    _date_key(bar_date),
+                    _to_json(weights),
+                    _optional_json(accuracies),
+                    update_reason,
+                ),
+            )
+            return int(cursor.lastrowid)
+
     def log_portfolio_snapshot(
         self,
         bar_date: str | date | datetime,
@@ -268,6 +307,13 @@ class DecisionLogger:
         end: str | date | datetime | None = None,
     ) -> pd.DataFrame:
         return self._read_table("decisions", ticker=ticker, start=start, end=end)
+
+    def get_agent_weights(
+        self,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        return self._read_table("agent_weight_logs", start=start, end=end)
 
     def get_portfolio_snapshots(
         self,

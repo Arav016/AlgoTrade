@@ -1,0 +1,15 @@
+consensus:
+  buy_threshold: 0.35
+  sell_threshold: -0.35
+  default_target_position_pct: 0.10
+  weights:
+    analyst: 0.25
+    risk_manager: 0.25
+    macro_watcher: 0.25
+    execution: 0.25
+adaptive_weights:
+  update_window: 20
+  learning_rate: 0.20
+  min_weight: 0.05
+  max_weight: 0.70
+  neutral_return_band: 0.001
