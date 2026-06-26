@@ -1,14 +1,9 @@
 from __future__ import annotations
 
-import json
-import math
 from collections.abc import Mapping
-from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
-from pydantic import BaseModel
-
 from agent_schema import (
     AnalystEvidence,
     AnalystSignal,
@@ -19,6 +14,7 @@ from analysis import compute_market_snapshot
 from data.yfinance_fetcher import fetch_earnings, fetch_fundamentals
 
 from .base_agent import BaseAgent
+from .context import dumps_context
 from .prompts import ANALYST_SYSTEM_PROMPT
 
 
@@ -27,7 +23,6 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
 
     def __init__(
         self,
-        model: str | None = None,
         client: Any | None = None,
         earnings_limit: int = 8,
     ) -> None:
@@ -36,7 +31,6 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         super().__init__(
             output_model=AnalystSignal,
             system_prompt=ANALYST_SYSTEM_PROMPT,
-            model=model,
             client=client,
         )
         self.earnings_limit = earnings_limit
@@ -64,7 +58,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         macro_regime: MacroRegime,
     ) -> AnalystSignal:
         threshold = macro_regime.analyst_buy_threshold
-        if signal.signal != "BUY" or signal.confidence >= threshold:
+        if signal.signal != "BUY" or signal.confidence > threshold:
             return signal
 
         evidence = list(signal.supporting_evidence)
@@ -131,20 +125,15 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
                 "Evaluate the instrument as of the market snapshot timestamp and "
                 "return an AnalystSignal."
             ),
-            "market_snapshot": market_snapshot.model_dump(mode="json"),
+            "market_snapshot": market_snapshot.model_dump(mode="json", exclude_none=True),
             "earnings_history": _earnings_records(
                 earnings_history,
                 self.earnings_limit,
             ),
             "fundamentals": dict(fundamentals),
-            "macro_regime": macro_regime.model_dump(mode="json"),
+            "macro_regime": macro_regime.model_dump(mode="json", exclude_none=True),
         }
-        return json.dumps(
-            _to_jsonable(payload),
-            indent=2,
-            sort_keys=True,
-            allow_nan=False,
-        )
+        return dumps_context(payload)
 
 
 def _earnings_records(frame: pd.DataFrame, limit: int) -> list[dict[str, Any]]:
@@ -158,23 +147,3 @@ def _earnings_records(frame: pd.DataFrame, limit: int) -> list[dict[str, Any]]:
         records.append(record)
     return records
 
-
-def _to_jsonable(value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, BaseModel):
-        return _to_jsonable(value.model_dump(mode="json"))
-    if isinstance(value, Mapping):
-        return {str(key): _to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_jsonable(item) for item in value]
-    missing = pd.isna(value)
-    if isinstance(missing, bool) and missing:
-        return None
-    if isinstance(value, (pd.Timestamp, datetime, date)):
-        return value.isoformat()
-    if hasattr(value, "item"):
-        return _to_jsonable(value.item())
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    return value

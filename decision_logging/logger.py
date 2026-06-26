@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone
@@ -28,8 +29,17 @@ class DecisionLogger:
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
+    @contextmanager
+    def _connection(self):
+        conn = self.connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
-        with self.connect() as conn:
+        with self._connection() as conn:
             self._migrate_decisions_reasoning_nullable(conn)
             conn.executescript(
                 """
@@ -150,7 +160,7 @@ class DecisionLogger:
         timestamp: datetime | None = None,
     ) -> int:
         """Persist one agent's raw output for one ticker/bar."""
-        with self.connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO agent_logs (
@@ -183,7 +193,7 @@ class DecisionLogger:
         timestamp: datetime | None = None,
     ) -> int:
         """Persist the orchestrator's final decision for one ticker/bar."""
-        with self.connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO decisions (
@@ -217,7 +227,7 @@ class DecisionLogger:
         timestamp: datetime | None = None,
     ) -> int:
         """Persist orchestrator agent-weight evolution."""
-        with self.connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO agent_weight_logs (
@@ -245,7 +255,7 @@ class DecisionLogger:
         timestamp: datetime | None = None,
     ) -> int:
         """Persist a portfolio snapshot after a bar."""
-        with self.connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO portfolio_snapshots (
@@ -347,7 +357,7 @@ class DecisionLogger:
             params.append(_date_key(end))
 
         query.append("ORDER BY bar_date, id")
-        with self.connect() as conn:
+        with self._connection() as conn:
             return pd.read_sql_query(" ".join(query), conn, params=params)
 
 

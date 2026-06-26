@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
 from typing import Any
-
-import pandas as pd
-from pydantic import BaseModel
 
 from agent_schema import AnalystSignal, MacroRegime, MarketSnapshot, RiskDecision
 from portfolio.tracker import Portfolio
 
 from .base_agent import BaseAgent
+from .context import dumps_context
 from .prompts import RISK_MANAGER_SYSTEM_PROMPT
 
 
@@ -33,14 +29,12 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
 
     def __init__(
         self,
-        model: str | None = None,
         client: Any | None = None,
         limits: RiskLimits | None = None,
     ) -> None:
         super().__init__(
             output_model=RiskDecision,
             system_prompt=RISK_MANAGER_SYSTEM_PROMPT,
-            model=model,
             client=client,
         )
         self.limits = limits or RiskLimits()
@@ -70,13 +64,18 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 "No new long exposure is added.",
             )
 
-        hard_veto = self._check_hard_rules(
+        portfolio_state = self._portfolio_state(
             market_snapshot,
             portfolio,
             target_position_pct,
             symbol_sector,
             sector_by_symbol,
             atr_30d_average,
+        )
+        hard_veto = self._check_hard_rules(
+            market_snapshot,
+            symbol_sector,
+            portfolio_state,
             earnings_in_days,
         )
         if hard_veto is not None:
@@ -85,12 +84,8 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         context = self.build_context(
             analyst_signal,
             market_snapshot,
-            portfolio,
             macro_regime,
-            target_position_pct,
-            symbol_sector,
-            sector_by_symbol,
-            atr_30d_average,
+            portfolio_state,
             earnings_in_days,
         )
         decision = self.run(context)
@@ -102,29 +97,17 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         self,
         analyst_signal: AnalystSignal,
         market_snapshot: MarketSnapshot,
-        portfolio: Portfolio,
         macro_regime: MacroRegime,
-        target_position_pct: float,
-        symbol_sector: str,
-        sector_by_symbol: Mapping[str, str],
-        atr_30d_average: float,
+        portfolio_state: Mapping[str, Any],
         earnings_in_days: int | None = None,
     ) -> str:
         """Build a deterministic JSON context for the LLM judgment layer."""
-        portfolio_state = self._portfolio_state(
-            market_snapshot,
-            portfolio,
-            target_position_pct,
-            symbol_sector,
-            sector_by_symbol,
-            atr_30d_average,
-        )
         payload = {
             "task": "Evaluate whether the proposed BUY is safe to take.",
-            "analyst_signal": analyst_signal.model_dump(mode="json"),
-            "market_snapshot": market_snapshot.model_dump(mode="json"),
+            "analyst_signal": analyst_signal.model_dump(mode="json", exclude_none=True),
+            "market_snapshot": market_snapshot.model_dump(mode="json", exclude_none=True),
             "portfolio_state": portfolio_state,
-            "macro_regime": macro_regime.model_dump(mode="json"),
+            "macro_regime": macro_regime.model_dump(mode="json", exclude_none=True),
             "earnings_timing": {
                 "earnings_in_days": earnings_in_days,
                 "blackout_days": self.limits.earnings_blackout_days,
@@ -145,31 +128,15 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 "determines actual share quantity and order pricing."
             ),
         }
-        return json.dumps(
-            _to_jsonable(payload),
-            indent=2,
-            sort_keys=True,
-            allow_nan=False,
-        )
+        return dumps_context(payload)
 
     def _check_hard_rules(
         self,
         market_snapshot: MarketSnapshot,
-        portfolio: Portfolio,
-        target_position_pct: float,
         symbol_sector: str,
-        sector_by_symbol: Mapping[str, str],
-        atr_30d_average: float,
+        state: Mapping[str, Any],
         earnings_in_days: int | None = None,
     ) -> RiskDecision | None:
-        state = self._portfolio_state(
-            market_snapshot,
-            portfolio,
-            target_position_pct,
-            symbol_sector,
-            sector_by_symbol,
-            atr_30d_average,
-        )
         missing_sector_symbols = state["missing_sector_symbols"]
         if missing_sector_symbols:
             return _veto(
@@ -371,23 +338,3 @@ def _positive_float(value: float, field_name: str) -> float:
         raise ValueError(f"{field_name} must be a positive finite number.")
     return normalized
 
-
-def _to_jsonable(value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, BaseModel):
-        return _to_jsonable(value.model_dump(mode="json"))
-    if isinstance(value, Mapping):
-        return {str(key): _to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_jsonable(item) for item in value]
-    missing = pd.isna(value)
-    if isinstance(missing, bool) and missing:
-        return None
-    if isinstance(value, (pd.Timestamp, datetime, date)):
-        return value.isoformat()
-    if hasattr(value, "item"):
-        return _to_jsonable(value.item())
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    return value

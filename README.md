@@ -78,11 +78,10 @@ print(latest.indicators.volume_ratio)
 
 ## Analyst Agent
 
-Set the OpenAI credentials and optional model in `.env`:
+Set the LLM credentials in `.env`. The project model is fixed in code as `gpt-5-mini`:
 
 ```bash
 OPENAI_API_KEY=your_openai_api_key
-OPENAI_MODEL=gpt-5-mini
 ```
 
 Analyze preassembled inputs from a backtest or orchestrator:

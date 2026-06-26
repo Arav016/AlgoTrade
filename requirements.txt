@@ -4,3 +4,4 @@ fredapi
 python-dotenv
 pydantic
 openai
+pytest

@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_MACRO_SERIES",
     "DEFAULT_MAX_MACRO_GAP_DAYS",
+    "DEFAULT_CACHE_STALENESS_DAYS",
     "MIN_MACRO_SERIES",
     "DEFAULT_SERIES_DESCRIPTIONS",
     "FredFetchError",
@@ -39,6 +40,15 @@ __all__ = [
 
 MIN_MACRO_SERIES = 5
 DEFAULT_MAX_MACRO_GAP_DAYS = 370
+DEFAULT_CACHE_STALENESS_DAYS = 7
+_SERIES_CACHE_STALENESS_DAYS = {
+    "FEDFUNDS": 45,
+    "CPIAUCSL": 45,
+    "UNRATE": 45,
+    "GDPC1": 125,
+    "T10Y2Y": 7,
+    "VIXCLS": 7,
+}
 DEFAULT_MACRO_SERIES: tuple[str, ...] = (
     "FEDFUNDS",
     "CPIAUCSL",
@@ -202,11 +212,13 @@ def resample_to_daily(
     if frame.empty:
         return frame.copy()
 
-    daily = frame.copy()
-    daily.index = pd.to_datetime(daily.index)
-    if daily.index.tz is not None:
-        daily.index = daily.index.tz_localize(None)
-    daily = daily.sort_index()
+    raw_frame = frame.copy()
+    raw_frame.index = pd.to_datetime(raw_frame.index)
+    if raw_frame.index.tz is not None:
+        raw_frame.index = raw_frame.index.tz_localize(None)
+    raw_frame = raw_frame.sort_index()
+
+    daily = raw_frame.copy()
 
     start_date = pd.Timestamp(start) if start is not None else daily.index.min()
     end_date = pd.Timestamp(end) if end is not None else daily.index.max()
@@ -219,6 +231,7 @@ def resample_to_daily(
     daily = daily.reindex(daily.index.union(calendar)).sort_index().ffill()
     daily = daily.reindex(calendar)
     daily.index.name = "date"
+    daily.attrs["raw_macro_frame"] = raw_frame
     return daily
 
 
@@ -302,6 +315,7 @@ def get_macro_series_cached(
     api_key: str | None = None,
     as_of_date: str | None = None,
     drop_missing: bool = True,
+    max_staleness_days: int | None = None,
 ) -> pd.Series:
     """Load one FRED series from cache when coverage exists, otherwise fetch it."""
     normalized_id = _normalize_series_id(series_id)
@@ -311,21 +325,35 @@ def get_macro_series_cached(
         as_of_date=as_of_date,
         drop_missing=drop_missing,
     )
-    if cache is not None and cache.has_macro_series(
-        normalized_id,
-        options.start,
-        options.end,
-        vintage_date=options.as_of_date,
-    ):
-        return cache.load_macro_series(
+    if cache is not None:
+        cached = _load_recent_cached_series(
+            cache,
             normalized_id,
-            options.start,
-            options.end,
-            vintage_date=options.as_of_date,
+            options,
+            max_staleness_days=max_staleness_days,
         )
+        if cached is not None:
+            return cached
 
     client = fred or build_fred_client(api_key)
-    series = _fetch_one_series(client, normalized_id, options)
+    try:
+        series = _fetch_one_series(client, normalized_id, options)
+    except FredFetchError:
+        if cache is not None:
+            cached = _load_recent_cached_series(
+                cache,
+                normalized_id,
+                options,
+                max_staleness_days=max_staleness_days,
+            )
+            if cached is not None:
+                log.warning(
+                    "%s: FRED fetch failed; using recent cached data through %s.",
+                    normalized_id,
+                    cached.index.max().date(),
+                )
+                return cached
+        raise
     if cache is not None:
         cache.upsert_macro_series(
             normalized_id,
@@ -346,6 +374,7 @@ def get_many_macro_series_cached(
     drop_missing: bool = True,
     skip_errors: bool = False,
     minimum_series: int = MIN_MACRO_SERIES,
+    max_staleness_days: int | None = None,
 ) -> dict[str, pd.Series]:
     """Cache-first batch FRED fetch with partial cache-hit support."""
     normalized_ids = _normalize_series_ids(series_ids)
@@ -380,18 +409,14 @@ def get_many_macro_series_cached(
     fetched: dict[str, pd.Series] = {}
     missing_ids: list[str] = []
     for series_id in normalized_ids:
-        if cache.has_macro_series(
+        cached = _load_recent_cached_series(
+            cache,
             series_id,
-            options.start,
-            options.end,
-            vintage_date=options.as_of_date,
-        ):
-            fetched[series_id] = cache.load_macro_series(
-                series_id,
-                options.start,
-                options.end,
-                vintage_date=options.as_of_date,
-            )
+            options,
+            max_staleness_days=max_staleness_days,
+        )
+        if cached is not None:
+            fetched[series_id] = cached
         else:
             missing_ids.append(series_id)
 
@@ -402,10 +427,33 @@ def get_many_macro_series_cached(
             options=options,
             api_key=api_key,
             fred=fred,
-            skip_errors=skip_errors,
+            skip_errors=True,
         )
         cache_macro_series(cache, fresh, vintage_date=options.as_of_date)
         fetched.update(fresh)
+        for series_id, reason in list(fetch_failures.items()):
+            cached = _load_recent_cached_series(
+                cache,
+                series_id,
+                options,
+                max_staleness_days=max_staleness_days,
+            )
+            if cached is not None:
+                log.warning(
+                    "%s: FRED fetch failed (%s); using recent cached data through %s.",
+                    series_id,
+                    reason,
+                    cached.index.max().date(),
+                )
+                fetched[series_id] = cached
+                del fetch_failures[series_id]
+        if fetch_failures and not skip_errors:
+            _require_minimum_count(
+                actual=len(fetched),
+                minimum=minimum_series,
+                item_name="available macro series",
+                failures=fetch_failures,
+            )
 
     _require_minimum_count(
         actual=len(fetched),
@@ -419,6 +467,52 @@ def get_many_macro_series_cached(
         if series_id in fetched
     }
 
+def _load_recent_cached_series(
+    cache: SQLiteCache,
+    series_id: str,
+    options: FredFetchOptions,
+    max_staleness_days: int | None = None,
+) -> pd.Series | None:
+    if options.start is None or options.end is None:
+        return None
+
+    cached = cache.load_macro_series(
+        series_id,
+        options.start,
+        options.end,
+        vintage_date=options.as_of_date,
+    )
+    if cached.empty:
+        return None
+
+    requested_start = pd.Timestamp(options.start)
+    requested_end = pd.Timestamp(options.end)
+    cached_start = pd.Timestamp(cached.index.min())
+    cached_end = pd.Timestamp(cached.index.max())
+    allowed_staleness = _cache_staleness_days(series_id, max_staleness_days)
+
+    starts_close_enough = (
+        cached_start <= requested_start
+        or (cached_start - requested_start).days <= allowed_staleness
+    )
+    ends_close_enough = (
+        cached_end >= requested_end
+        or (requested_end - cached_end).days <= allowed_staleness
+    )
+    if starts_close_enough and ends_close_enough:
+        return cached
+    return None
+
+
+def _cache_staleness_days(series_id: str, override: int | None = None) -> int:
+    if override is not None:
+        if override < 0:
+            raise ValueError("max_staleness_days cannot be negative.")
+        return int(override)
+    return _SERIES_CACHE_STALENESS_DAYS.get(
+        _normalize_series_id(series_id),
+        DEFAULT_CACHE_STALENESS_DAYS,
+    )
 
 def _fetch_normalized_macro_series(
     series_ids: tuple[str, ...] | list[str],

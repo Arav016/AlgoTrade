@@ -24,6 +24,15 @@ ANALYST_BUY_THRESHOLDS = {
     "UNCERTAIN": 0.70,
     "RISK_OFF": 0.80,
 }
+SERIES_STALENESS_DAYS = {
+    "FEDFUNDS": 45,
+    "CPIAUCSL": 45,
+    "UNRATE": 45,
+    "T10Y2Y": 7,
+    "VIXCLS": 7,
+    "GDPC1": 125,
+}
+UNCERTAIN_CONFIDENCE = 0.30
 
 
 class MacroWatcherError(ValueError):
@@ -54,61 +63,82 @@ class MacroWatcherAgent:
             if cached is not None:
                 return cached
 
-        frame = _prepare_macro_frame(macro_data)
-        requested = (
-            _normalize_date(as_of_date)
-            if as_of_date is not None
-            else pd.Timestamp(frame.index.max()).normalize()
-        )
-        scheduled = _scheduled_date(requested, self.evaluation_weekday)
-        cache_key = scheduled.date()
-
-        available = frame.loc[frame.index <= scheduled]
-        if available.empty:
-            raise MacroWatcherError(
-                f"No macro observations are available by {scheduled.date()}."
+        try:
+            frame = _prepare_macro_frame(macro_data)
+            requested = (
+                _normalize_date(as_of_date)
+                if as_of_date is not None
+                else pd.Timestamp(frame.index.max()).normalize()
             )
+            scheduled = _scheduled_date(requested, self.evaluation_weekday)
+            cache_key = scheduled.date()
 
-        observation_date = pd.Timestamp(available.index[-1]).normalize()
-        metrics = _derive_metrics(available, observation_date)
-        warning_signals, supportive_signals = _assess_signals(metrics)
-        regime = _classify_regime(
-            len(warning_signals),
-            len(supportive_signals),
-        )
-        cycle_stage = _classify_cycle_stage(metrics)
-        fed_stance = _classify_fed_stance(metrics)
-        sectors_to_favor, sectors_to_avoid = _recommend_sectors(
-            cycle_stage,
-            fed_stance,
-            regime,
-        )
+            available = frame.loc[frame.index <= scheduled]
+            if available.empty:
+                raise MacroWatcherError(
+                    f"No macro observations are available by {scheduled.date()}."
+                )
 
-        result = MacroRegime(
-            as_of_date=scheduled.date(),
-            regime=regime,
-            confidence=_classification_confidence(
-                regime,
+            stale_signals = _stale_macro_signals(frame, scheduled)
+            if stale_signals:
+                result = _uncertain_regime(
+                    scheduled,
+                    "Macro data is stale: " + "; ".join(stale_signals),
+                    warning_signals=stale_signals,
+                )
+                self._weekly_cache[cache_key] = result
+                return result
+
+            observation_date = pd.Timestamp(available.index[-1]).normalize()
+            metrics = _derive_metrics(available, observation_date)
+            warning_signals, supportive_signals = _assess_signals(metrics)
+            regime = _classify_regime(
                 len(warning_signals),
                 len(supportive_signals),
-            ),
-            cycle_stage=cycle_stage,
-            fed_stance=fed_stance,
-            analyst_buy_threshold=ANALYST_BUY_THRESHOLDS[regime],
-            warning_count=len(warning_signals),
-            warning_signals=warning_signals,
-            supportive_signals=supportive_signals,
-            metrics=metrics,
-            reasoning=_build_reasoning(
-                regime,
+            )
+            cycle_stage = _classify_cycle_stage(metrics)
+            fed_stance = _classify_fed_stance(metrics)
+            sectors_to_favor, sectors_to_avoid = _recommend_sectors(
                 cycle_stage,
                 fed_stance,
-                warning_signals,
-                supportive_signals,
-            ),
-            sectors_to_favor=sectors_to_favor,
-            sectors_to_avoid=sectors_to_avoid,
-        )
+                regime,
+            )
+
+            result = MacroRegime(
+                as_of_date=scheduled.date(),
+                regime=regime,
+                confidence=_classification_confidence(
+                    regime,
+                    len(warning_signals),
+                    len(supportive_signals),
+                ),
+                cycle_stage=cycle_stage,
+                fed_stance=fed_stance,
+                analyst_buy_threshold=ANALYST_BUY_THRESHOLDS[regime],
+                warning_count=len(warning_signals),
+                warning_signals=warning_signals,
+                supportive_signals=supportive_signals,
+                metrics=metrics,
+                reasoning=_build_reasoning(
+                    regime,
+                    cycle_stage,
+                    fed_stance,
+                    warning_signals,
+                    supportive_signals,
+                ),
+                sectors_to_favor=sectors_to_favor,
+                sectors_to_avoid=sectors_to_avoid,
+            )
+        except MacroWatcherError as exc:
+            requested = (
+                _normalize_date(as_of_date)
+                if as_of_date is not None
+                else pd.Timestamp.utcnow().normalize()
+            )
+            scheduled = _scheduled_date(requested, self.evaluation_weekday)
+            cache_key = scheduled.date()
+            result = _uncertain_regime(scheduled, str(exc))
+
         self._weekly_cache[cache_key] = result
         return result
 
@@ -122,10 +152,11 @@ class MacroWatcherAgent:
             cached = self._cached_result(as_of_date)
             if cached is not None:
                 return cached
-        return self.evaluate(
-            macro_series_to_frame(series_by_id),
-            as_of_date=as_of_date,
-        )
+        try:
+            frame = macro_series_to_frame(series_by_id)
+        except ValueError:
+            frame = pd.DataFrame()
+        return self.evaluate(frame, as_of_date=as_of_date)
 
     def clear_cache(self) -> None:
         self._weekly_cache.clear()
@@ -156,9 +187,63 @@ def _prepare_macro_frame(frame: pd.DataFrame) -> pd.DataFrame:
         raise MacroWatcherError("macro_data contains invalid dates.")
     prepared = prepared.loc[~prepared.index.duplicated(keep="last")].sort_index()
     prepared = prepared.loc[:, list(REQUIRED_MACRO_SERIES)]
-    prepared = prepared.apply(pd.to_numeric, errors="coerce").ffill()
-    return prepared
 
+    raw_source = frame.attrs.get("raw_macro_frame")
+    if raw_source is not None:
+        raw = raw_source.copy()
+        raw.columns = [str(column).strip().upper() for column in raw.columns]
+        raw.index = pd.to_datetime(raw.index, errors="coerce")
+        raw = raw.loc[~raw.index.duplicated(keep="last")].sort_index()
+        raw = raw.loc[:, list(REQUIRED_MACRO_SERIES)]
+        raw = raw.apply(pd.to_numeric, errors="coerce")
+    else:
+        raw = prepared.apply(pd.to_numeric, errors="coerce")
+
+    numeric = prepared.apply(pd.to_numeric, errors="coerce")
+    filled = numeric.ffill()
+    filled.attrs["raw_macro_frame"] = raw
+    return filled
+
+def _stale_macro_signals(frame: pd.DataFrame, scheduled: pd.Timestamp) -> list[str]:
+    raw = frame.attrs.get("raw_macro_frame", frame)
+    stale: list[str] = []
+    for series_id in REQUIRED_MACRO_SERIES:
+        history = raw.loc[raw.index <= scheduled, series_id].dropna()
+        if history.empty:
+            stale.append(f"{series_id} has no observation by {scheduled.date()}.")
+            continue
+        last_date = pd.Timestamp(history.index[-1]).normalize()
+        age_days = int((scheduled - last_date).days)
+        threshold = SERIES_STALENESS_DAYS[series_id]
+        if age_days > threshold:
+            stale.append(
+                f"{series_id} latest observation is {age_days} days old "
+                f"(threshold {threshold})."
+            )
+    return stale
+
+
+def _uncertain_regime(
+    scheduled: pd.Timestamp,
+    reason: str,
+    warning_signals: list[str] | None = None,
+) -> MacroRegime:
+    warnings = warning_signals or [reason]
+    return MacroRegime(
+        as_of_date=scheduled.date(),
+        regime="UNCERTAIN",
+        confidence=UNCERTAIN_CONFIDENCE,
+        cycle_stage="contraction",
+        fed_stance="neutral",
+        analyst_buy_threshold=ANALYST_BUY_THRESHOLDS["UNCERTAIN"],
+        warning_count=len(warnings),
+        warning_signals=warnings,
+        supportive_signals=[],
+        metrics={},
+        reasoning=f"Macro regime set to UNCERTAIN because {reason}",
+        sectors_to_favor=["Consumer Staples", "Health Care", "Utilities"],
+        sectors_to_avoid=["Consumer Discretionary", "Industrials"],
+    )
 
 def _derive_metrics(
     frame: pd.DataFrame,
