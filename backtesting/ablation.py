@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from agent_schema import AnalystSignal, ExecutionOrder, MacroRegime, MarketSnapshot, RiskDecision
+from agents import LangGraphTradingPipeline, Orchestrator, OrchestratorConfig
+from agents.execution import ExecutionAgent
+from agents.macro_watcher import MacroWatcherAgent
+from agents.risk_manager import RiskManagerAgent
+from portfolio.tracker import Portfolio
+
+from .engine import BacktestConfig, BacktestEngine, BacktestResult
+
+
+@dataclass(frozen=True)
+class AblationConfig:
+    """One scientific comparison configuration."""
+
+    name: str
+    use_risk_manager: bool
+    use_macro_watcher: bool
+    adaptive_weights: bool
+
+
+DEFAULT_ABLATIONS = (
+    AblationConfig("1_analyst_only", use_risk_manager=False, use_macro_watcher=False, adaptive_weights=False),
+    AblationConfig("2_analyst_risk", use_risk_manager=True, use_macro_watcher=False, adaptive_weights=False),
+    AblationConfig("3_analyst_risk_macro", use_risk_manager=True, use_macro_watcher=True, adaptive_weights=False),
+    AblationConfig("4_full_system", use_risk_manager=True, use_macro_watcher=True, adaptive_weights=True),
+)
+
+
+class AnalystResponseCache:
+    """Small prompt-response cache to avoid repeated Analyst LLM calls."""
+
+    def __init__(self, cache_path: str | Path | None = None) -> None:
+        self.cache_path = Path(cache_path) if cache_path else None
+        self._memory: dict[str, str] = {}
+        if self.cache_path is not None and self.cache_path.exists():
+            self._memory.update(_load_json_mapping(self.cache_path))
+
+    def get(self, key: str) -> AnalystSignal | None:
+        raw = self._memory.get(key)
+        if raw is None:
+            return None
+        return AnalystSignal.model_validate_json(raw)
+
+    def set(self, key: str, signal: AnalystSignal) -> None:
+        self._memory[key] = signal.model_dump_json()
+        if self.cache_path is not None:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_mapping(self.cache_path, self._memory)
+
+
+class CachedAnalystAgent:
+    """Cache wrapper around the real AnalystAgent interface."""
+
+    def __init__(self, delegate: Any, cache: AnalystResponseCache | None = None) -> None:
+        self.delegate = delegate
+        self.cache = cache or AnalystResponseCache()
+        self.last_latency_ms: float | None = None
+
+    def analyze(
+        self,
+        market_snapshot: MarketSnapshot,
+        earnings_history: pd.DataFrame,
+        fundamentals: Mapping[str, Any],
+        macro_regime: MacroRegime,
+    ) -> AnalystSignal:
+        context = self.delegate.build_context(
+            market_snapshot,
+            earnings_history,
+            fundamentals,
+            macro_regime,
+        )
+        key = hashlib.sha256(context.encode("utf-8")).hexdigest()
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.last_latency_ms = 0.0
+            return cached
+        signal = self.delegate.run(context)
+        signal = self.delegate._apply_macro_confidence_gate(signal, macro_regime)
+        self.cache.set(key, signal)
+        self.last_latency_ms = getattr(self.delegate, "last_latency_ms", None)
+        return signal
+
+
+class NullMacroWatcher:
+    """Permissive macro watcher used to remove macro contribution."""
+
+    def get_regime(self, as_of_date) -> MacroRegime:
+        return _neutral_macro_regime(as_of_date)
+
+    def evaluate_series(self, series_by_id, as_of_date=None) -> MacroRegime:
+        return self.get_regime(as_of_date)
+
+
+class NullRiskManager:
+    """Pass-through risk manager used to isolate Analyst contribution."""
+
+    last_latency_ms = 0.0
+
+    def assess_trade(
+        self,
+        analyst_signal,
+        market_snapshot,
+        portfolio,
+        macro_regime,
+        target_position_pct,
+        symbol_sector,
+        sector_by_symbol,
+        atr_30d_average,
+        earnings_in_days=None,
+    ) -> RiskDecision:
+        if analyst_signal.signal == "HOLD":
+            return RiskDecision(
+                approved=False,
+                size_adjustment=0.0,
+                reasoning="Null risk manager passes through HOLD.",
+                stress_scenario="No new risk.",
+                veto_reason="Analyst signal is HOLD.",
+            )
+        return RiskDecision(
+            approved=True,
+            size_adjustment=1.0,
+            reasoning="Null risk manager approved pass-through signal.",
+            stress_scenario="No risk filtering applied in this ablation.",
+            veto_reason=None,
+        )
+
+
+def build_ablation_pipeline(
+    config: AblationConfig,
+    analyst_agent: Any,
+    macro_watcher: Any | None = None,
+    risk_manager: Any | None = None,
+    execution_agent: Any | None = None,
+    analyst_cache: AnalystResponseCache | None = None,
+    orchestrator_config: OrchestratorConfig | None = None,
+) -> LangGraphTradingPipeline:
+    """Wire a LangGraph pipeline with null agents where the ablation disables them."""
+    base_config = orchestrator_config or OrchestratorConfig()
+    if not config.adaptive_weights:
+        base_config = OrchestratorConfig(
+            buy_threshold=base_config.buy_threshold,
+            sell_threshold=base_config.sell_threshold,
+            default_target_position_pct=base_config.default_target_position_pct,
+            agent_weights=dict(base_config.agent_weights),
+            update_window=10**9,
+            learning_rate=0.0,
+            min_weight=base_config.min_weight,
+            max_weight=base_config.max_weight,
+            neutral_return_band=base_config.neutral_return_band,
+        )
+
+    analyst = CachedAnalystAgent(analyst_agent, analyst_cache)
+    macro = macro_watcher if config.use_macro_watcher else NullMacroWatcher()
+    risk = risk_manager if config.use_risk_manager else NullRiskManager()
+    orchestrator = Orchestrator(
+        macro_watcher=macro or MacroWatcherAgent(),
+        analyst=analyst,
+        risk_manager=risk or RiskManagerAgent(),
+        execution_agent=execution_agent or ExecutionAgent(),
+        logger=None,
+        config=base_config,
+    )
+    return LangGraphTradingPipeline(orchestrator)
+
+
+class AblationRunner:
+    """Run identical data through multiple agent configurations."""
+
+    def __init__(
+        self,
+        pipeline_factory: Callable[[AblationConfig], LangGraphTradingPipeline],
+        backtest_config: BacktestConfig | None = None,
+        configs: tuple[AblationConfig, ...] = DEFAULT_ABLATIONS,
+    ) -> None:
+        self.pipeline_factory = pipeline_factory
+        self.backtest_config = backtest_config or BacktestConfig()
+        self.configs = configs
+
+    def run(
+        self,
+        symbol: str,
+        ohlcv: pd.DataFrame,
+        fundamentals: Mapping[str, Any] | None = None,
+        earnings_records: list[Mapping[str, Any]] | None = None,
+        symbol_sector: str = "UNKNOWN",
+        sector_by_symbol: Mapping[str, str] | None = None,
+    ) -> tuple[pd.DataFrame, dict[str, BacktestResult]]:
+        results: dict[str, BacktestResult] = {}
+        rows: list[dict[str, Any]] = []
+        for config in self.configs:
+            engine = BacktestEngine(
+                self.pipeline_factory(config),
+                config=self.backtest_config,
+            )
+            result = engine.run(
+                symbol,
+                ohlcv,
+                fundamentals=fundamentals,
+                earnings_records=earnings_records,
+                symbol_sector=symbol_sector,
+                sector_by_symbol=sector_by_symbol,
+            )
+            results[config.name] = result
+            rows.append(
+                {
+                    "strategy": config.name,
+                    "sharpe": result.metrics.sharpe,
+                    "sortino": result.metrics.sortino,
+                    "max_drawdown": -result.metrics.max_drawdown,
+                    "annual_return": result.metrics.annual_return,
+                    "win_rate": result.metrics.win_rate,
+                    "trades": result.metrics.total_trades,
+                    "ending_equity": result.metrics.ending_equity,
+                }
+            )
+        return pd.DataFrame(rows), results
+
+
+def _neutral_macro_regime(as_of_date: Any) -> MacroRegime:
+    return MacroRegime(
+        as_of_date=pd.Timestamp(as_of_date).date(),
+        regime="RISK_ON",
+        confidence=0.0,
+        cycle_stage="expansion",
+        fed_stance="neutral",
+        analyst_buy_threshold=0.0,
+        warning_count=0,
+        warning_signals=[],
+        supportive_signals=[],
+        metrics={},
+        reasoning="Null macro watcher: no macro filtering applied.",
+        sectors_to_favor=[],
+        sectors_to_avoid=[],
+    )
+
+
+def _load_json_mapping(path: Path) -> dict[str, str]:
+    import json
+
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        return {}
+    return {str(key): str(value) for key, value in loaded.items()}
+
+
+def _write_json_mapping(path: Path, values: Mapping[str, str]) -> None:
+    import json
+
+    path.write_text(json.dumps(dict(values), sort_keys=True), encoding="utf-8")

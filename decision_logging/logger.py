@@ -97,6 +97,12 @@ class DecisionLogger:
 
                 CREATE INDEX IF NOT EXISTS idx_agent_weight_logs_bar_date
                     ON agent_weight_logs (bar_date);
+
+                CREATE TABLE IF NOT EXISTS run_metadata (
+                    key TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    value_json TEXT NOT NULL
+                );
                 """
             )
 
@@ -245,6 +251,27 @@ class DecisionLogger:
             )
             return int(cursor.lastrowid)
 
+    def log_metadata(
+        self,
+        key: str,
+        value: Any,
+        timestamp: datetime | None = None,
+    ) -> str:
+        """Persist one run-level metadata record, replacing older value."""
+        normalized_key = _normalize_name(key)
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO run_metadata (key, timestamp, value_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    timestamp = excluded.timestamp,
+                    value_json = excluded.value_json
+                """,
+                (normalized_key, _timestamp_key(timestamp), _to_json(value)),
+            )
+        return normalized_key
+
     def log_portfolio_snapshot(
         self,
         bar_date: str | date | datetime,
@@ -331,6 +358,13 @@ class DecisionLogger:
         end: str | date | datetime | None = None,
     ) -> pd.DataFrame:
         return self._read_table("portfolio_snapshots", start=start, end=end)
+
+    def get_metadata(self) -> pd.DataFrame:
+        with self._connection() as conn:
+            return pd.read_sql_query(
+                "SELECT * FROM run_metadata ORDER BY key",
+                conn,
+            )
 
     def _read_table(
         self,
