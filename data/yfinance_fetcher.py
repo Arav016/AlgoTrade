@@ -1,6 +1,7 @@
 from __future__ import annotations
 import argparse
 import logging
+import time
 from pathlib import Path
 from typing import Iterable
 import pandas as pd
@@ -23,6 +24,25 @@ _OHLCV_RENAME: dict[str, str] = {
 }
 _OHLCV_COLS = ["open", "high", "low", "close", "adj_close", "volume"]
 _DAILY_INTERVALS = {"1d", "1wk", "1mo", "3mo"}
+_FUNDAMENTAL_KEYS = (
+    "pe_ratio",
+    "forward_pe",
+    "pb_ratio",
+    "revenue_growth",
+    "earnings_growth",
+    "profit_margin",
+    "debt_to_equity",
+    "free_cashflow",
+    "market_cap",
+    "week_52_high",
+    "week_52_low",
+    "analyst_target",
+    "short_float_pct",
+    "next_earnings_date",
+    "earnings_in_days",
+)
+DEFAULT_FUNDAMENTAL_RETRIES = 2
+DEFAULT_FUNDAMENTAL_RETRY_DELAY_SECONDS = 2.0
 
 def _normalize_frame(raw: pd.DataFrame) -> pd.DataFrame:
 
@@ -196,20 +216,105 @@ def fetch_earnings(symbol: str) -> pd.DataFrame:
     })
 
 
-def fetch_fundamentals(symbol: str) -> dict:
+def fetch_fundamentals(
+    symbol: str,
+    retries: int = DEFAULT_FUNDAMENTAL_RETRIES,
+    retry_delay_seconds: float = DEFAULT_FUNDAMENTAL_RETRY_DELAY_SECONDS,
+) -> dict:
     """
     Fetch point-in-time fundamental ratios for a symbol.
 
-    All values sourced from yfinance Ticker.info. Missing fields are None.
-    These change slowly — cache with a long TTL (e.g. 24h).
+    All values are sourced from yfinance Ticker.info. Missing fields are returned
+    as None. A transient Yahoo timeout is retried because the fundamentals
+    endpoint is noticeably less reliable than historical OHLCV downloads.
     """
     symbol = symbol.upper()
-    try:
-        info = yf.Ticker(symbol).info
-    except Exception as exc:
-        log.error("fetch_fundamentals failed for %s: %s", symbol, exc)
+    info = _fetch_ticker_info_with_retries(symbol, retries, retry_delay_seconds)
+    if not info:
+        return {}
+    return _fundamentals_from_info(info)
+
+
+def get_fundamentals_cached(
+    symbol: str,
+    cache: SQLiteCache | None = None,
+    retries: int = DEFAULT_FUNDAMENTAL_RETRIES,
+    retry_delay_seconds: float = DEFAULT_FUNDAMENTAL_RETRY_DELAY_SECONDS,
+    refresh: bool = False,
+) -> dict:
+    """Return cache-first fundamentals, refreshing from Yahoo when needed."""
+    symbol = symbol.upper()
+    if cache is not None and not refresh:
+        cached = cache.load_latest_fundamentals(symbol)
+        if cached:
+            return _complete_fundamentals(cached)
+
+    fundamentals = fetch_fundamentals(
+        symbol,
+        retries=retries,
+        retry_delay_seconds=retry_delay_seconds,
+    )
+    if fundamentals:
+        if cache is not None:
+            cache.upsert_fundamentals(symbol, fundamentals)
+        return fundamentals
+
+    if cache is None:
         return {}
 
+    cached = cache.load_latest_fundamentals(symbol)
+    if cached:
+        log.warning("Using cached fundamentals for %s after live fetch failed.", symbol)
+        return _complete_fundamentals(cached)
+    return {}
+
+def _fetch_ticker_info_with_retries(
+    symbol: str,
+    retries: int,
+    retry_delay_seconds: float,
+) -> dict:
+    attempts = max(1, int(retries) + 1)
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            info = yf.Ticker(symbol).get_info()
+            if info:
+                return info
+            log.warning(
+                "fetch_fundamentals returned empty info for %s on attempt %s/%s.",
+                symbol,
+                attempt,
+                attempts,
+            )
+        except Exception as exc:
+            last_error = exc
+            log.warning(
+                "fetch_fundamentals failed for %s on attempt %s/%s: %s",
+                symbol,
+                attempt,
+                attempts,
+                exc,
+            )
+        if attempt < attempts and retry_delay_seconds > 0:
+            time.sleep(retry_delay_seconds)
+
+    if last_error is not None:
+        log.error(
+            "fetch_fundamentals failed for %s after %s attempt(s): %s",
+            symbol,
+            attempts,
+            last_error,
+        )
+    else:
+        log.error(
+            "fetch_fundamentals returned no usable info for %s after %s attempt(s).",
+            symbol,
+            attempts,
+        )
+    return {}
+
+
+def _fundamentals_from_info(info: dict) -> dict:
     earnings_timestamp = info.get("earningsTimestamp")
     earnings_date = (
         pd.to_datetime(earnings_timestamp, unit="s", utc=True)
@@ -239,6 +344,10 @@ def fetch_fundamentals(symbol: str) -> dict:
         "next_earnings_date": earnings_timestamp,
         "earnings_in_days": earnings_in_days,
     }
+
+
+def _complete_fundamentals(values: dict) -> dict:
+    return {key: values.get(key) for key in _FUNDAMENTAL_KEYS}
 
 def validate_ohlcv(symbol: str,frame: pd.DataFrame,null_threshold: float = 0.05,) -> pd.DataFrame:
     

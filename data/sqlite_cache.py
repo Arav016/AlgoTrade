@@ -417,7 +417,7 @@ class SQLiteCache:
             return 0
 
         symbol_key = _normalize_symbol(symbol)
-        as_of_key = _date_key(as_of_date or pd.Timestamp.utcnow())
+        as_of_key = _date_key(as_of_date or pd.Timestamp.now(tz="UTC"))
         rows = [
             (symbol_key, as_of_key, str(metric), _nullable_float(value), source)
             for metric, value in values.items()

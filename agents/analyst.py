@@ -11,7 +11,8 @@ from agent_schema import (
     MarketSnapshot,
 )
 from analysis import compute_market_snapshot
-from data.yfinance_fetcher import fetch_earnings, fetch_fundamentals
+from data.sqlite_cache import SQLiteCache
+from data.yfinance_fetcher import fetch_earnings, get_fundamentals_cached
 
 from .base_agent import BaseAgent
 from .context import dumps_context
@@ -89,6 +90,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         macro_regime: MacroRegime,
         earnings_history: pd.DataFrame | None = None,
         fundamentals: Mapping[str, Any] | None = None,
+        cache: SQLiteCache | None = None,
     ) -> AnalystSignal:
         """Compute/fetch inputs for live analysis, not historical backtests.
 
@@ -99,7 +101,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         if earnings_history is None:
             earnings_history = fetch_earnings(snapshot.symbol)
         if fundamentals is None:
-            fundamentals = fetch_fundamentals(snapshot.symbol)
+            fundamentals = get_fundamentals_cached(snapshot.symbol, cache=cache)
         return self.analyze(
             snapshot,
             earnings_history,

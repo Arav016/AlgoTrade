@@ -42,11 +42,18 @@ class MacroWatcherError(ValueError):
 class MacroWatcherAgent:
     """Weekly deterministic macro regime classifier."""
 
-    def __init__(self, evaluation_weekday: int = 0) -> None:
+    def __init__(
+        self,
+        evaluation_weekday: int = 0,
+        series_by_id: Mapping[str, pd.Series] | None = None,
+        macro_data: pd.DataFrame | None = None,
+    ) -> None:
         if evaluation_weekday not in range(7):
             raise ValueError("evaluation_weekday must be between 0 and 6.")
         self.evaluation_weekday = evaluation_weekday
         self._weekly_cache: dict[date, MacroRegime] = {}
+        self._series_by_id = dict(series_by_id) if series_by_id is not None else None
+        self._macro_data = macro_data.copy() if macro_data is not None else None
 
     def should_run(self, as_of_date: str | date | pd.Timestamp) -> bool:
         """Return whether the scheduled weekly result has not been computed."""
@@ -157,6 +164,31 @@ class MacroWatcherAgent:
         except ValueError:
             frame = pd.DataFrame()
         return self.evaluate(frame, as_of_date=as_of_date)
+
+    def set_macro_series(self, series_by_id: Mapping[str, pd.Series]) -> MacroWatcherAgent:
+        """Store pre-fetched FRED series so graph state only needs bar_date."""
+        self._series_by_id = dict(series_by_id)
+        self._macro_data = None
+        self.clear_cache()
+        return self
+
+    def set_macro_data(self, macro_data: pd.DataFrame) -> MacroWatcherAgent:
+        """Store a pre-joined macro frame so graph state only needs bar_date."""
+        self._macro_data = macro_data.copy()
+        self._series_by_id = None
+        self.clear_cache()
+        return self
+
+    def get_regime(self, as_of_date: str | date | pd.Timestamp) -> MacroRegime:
+        """Classify using macro data owned by this watcher."""
+        if self._macro_data is not None:
+            return self.evaluate(self._macro_data, as_of_date=as_of_date)
+        if self._series_by_id is not None:
+            return self.evaluate_series(self._series_by_id, as_of_date=as_of_date)
+        raise MacroWatcherError(
+            "MacroWatcherAgent has no stored macro data. Call set_macro_series() "
+            "or set_macro_data(), or pass macro_series through the compatibility path."
+        )
 
     def clear_cache(self) -> None:
         self._weekly_cache.clear()
