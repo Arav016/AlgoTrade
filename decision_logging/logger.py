@@ -352,6 +352,44 @@ class DecisionLogger:
     ) -> pd.DataFrame:
         return self._read_table("agent_weight_logs", start=start, end=end)
 
+    def get_agent_weight_history(
+        self,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        """Return weight evolution in chart-friendly wide format."""
+        raw = self.get_agent_weights(start=start, end=end)
+        if raw.empty:
+            return pd.DataFrame(columns=["bar_date", "timestamp", "update_reason"])
+
+        rows: list[dict[str, Any]] = []
+        for _, row in raw.iterrows():
+            weights = _loads_json_object(row.get("weights_json"))
+            accuracies = _loads_json_object(row.get("accuracies_json"))
+            parsed: dict[str, Any] = {
+                "bar_date": row["bar_date"],
+                "timestamp": row["timestamp"],
+                "update_reason": row.get("update_reason"),
+            }
+            for agent_name, value in weights.items():
+                parsed[f"{agent_name}_weight"] = value
+            for agent_name, value in accuracies.items():
+                parsed[f"{agent_name}_accuracy"] = value
+            rows.append(parsed)
+        return pd.DataFrame(rows).sort_values(["bar_date", "timestamp"])
+
+    def export_agent_weight_history_csv(
+        self,
+        output_path: str | Path,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> Path:
+        """Write weight evolution data for plotting/reporting."""
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self.get_agent_weight_history(start=start, end=end).to_csv(output, index=False)
+        return output
+
     def get_portfolio_snapshots(
         self,
         start: str | date | datetime | None = None,
@@ -395,6 +433,16 @@ class DecisionLogger:
             return pd.read_sql_query(" ".join(query), conn, params=params)
 
 
+
+
+def _loads_json_object(raw: Any) -> dict[str, Any]:
+    if raw is None or raw == "":
+        return {}
+    try:
+        loaded = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
 
 def _to_json(value: Any) -> str:
     return json.dumps(_to_jsonable(value), sort_keys=True, separators=(",", ":"))

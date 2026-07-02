@@ -9,7 +9,7 @@ from typing import Any
 import pandas as pd
 
 from agent_schema import ExecutionOrder
-from agents import LangGraphTradingPipeline, PortfolioSnapshot
+from agents import LangGraphTradingPipeline, OrchestratorDecision, PortfolioSnapshot
 from analysis import compute_market_snapshots
 from portfolio.tracker import Portfolio, Trade
 
@@ -102,18 +102,21 @@ class BacktestEngine:
         snapshot_by_date = {pd.Timestamp(s.timestamp).normalize(): s for s in snapshots}
         ohlcv_by_date = clean_ohlcv.copy()
         ohlcv_by_date.index = pd.to_datetime(ohlcv_by_date.index).normalize()
+        snapshot_dates = [pd.Timestamp(s.timestamp).normalize() for s in snapshots]
         portfolio = Portfolio(self.config.starting_cash)
+        if snapshot_dates:
+            _reset_portfolio_clock(portfolio, snapshot_dates[0])
         events: list[BacktestEvent] = []
         decisions: list[dict[str, Any]] = []
 
         snapshot_dates = [pd.Timestamp(s.timestamp).normalize() for s in snapshots]
         for bar_date, next_date in zip(snapshot_dates[:-1], snapshot_dates[1:]):
-            snapshot = snapshot_by_date[bar_date]
-            next_bar = ohlcv_by_date.loc[next_date]
+            snapshot = snapshot_by_date[bar_date] #retrieves all features for current day
+            next_bar = ohlcv_by_date.loc[next_date] 
             portfolio.update_market_prices(
                 {snapshot.symbol: snapshot.close},
                 timestamp=_utc_timestamp(snapshot.timestamp),
-            )
+            ) #updating portfolio with current day close price
             state = {
                 "symbol": snapshot.symbol,
                 "bar_date": bar_date.date().isoformat(),
@@ -129,21 +132,37 @@ class BacktestEngine:
             if macro_regime is not None:
                 state["macro_regime"] = macro_regime
 
-            final_state = self.pipeline.invoke(state)
-            decision = final_state["decision"]
-            order = decision.execution_order
-            fill = simulate_order_fill(
-                order,
-                next_bar,
-                market_slippage_bps=self.config.market_slippage_bps,
-            )
-            trade, fill_reason = self._apply_fill(
-                portfolio,
-                snapshot.symbol,
-                fill,
-                _utc_timestamp(next_date),
-                bar_date.date().isoformat(),
-            )
+            try:
+                final_state = self.pipeline.invoke(state)
+                decision = final_state["decision"]
+                order = decision.execution_order
+                fill = simulate_order_fill(
+                    order,
+                    next_bar,
+                    market_slippage_bps=self.config.market_slippage_bps,
+                ) #simulates trade based on order and next bar OHLCV data
+                trade, fill_reason = self._apply_fill(
+                    portfolio,
+                    snapshot.symbol,
+                    fill,
+                    _utc_timestamp(next_date),
+                    bar_date.date().isoformat(),
+                ) #updates account balance and positions based on simulated fill
+                if order.action in {"BUY", "SELL"} and trade is None: #failure to fill the order, discard prediction from pipeline
+                    self.pipeline.discard_prediction(
+                        snapshot.symbol,
+                        bar_date.date().isoformat(),
+                        reason=fill_reason,
+                    )
+                event_error = final_state.get("error")
+            except Exception as exc:  # noqa: BLE001 - a bad bar must not abort the backtest.
+                final_state = {"error": f"{type(exc).__name__}: {exc}"}
+                decision = _pipeline_error_decision(final_state["error"])
+                order = decision.execution_order
+                fill = BacktestFill(False, "HOLD", 0.0, None, "Pipeline error; no order submitted.")
+                trade = None
+                fill_reason = fill.reason
+                event_error = final_state["error"]
             portfolio.update_market_prices(
                 {snapshot.symbol: float(next_bar["close"])},
                 timestamp=_utc_timestamp(next_date),
@@ -159,7 +178,7 @@ class BacktestEngine:
                 fill_price=fill.fill_price if trade is not None else None,
                 fill_reason=fill_reason,
                 weighted_score=decision.weighted_score,
-                error=final_state.get("error"),
+                error=event_error,
             )
             events.append(event)
             decisions.append(
@@ -206,7 +225,7 @@ class BacktestEngine:
                     commission=self.config.commission_per_trade,
                     timestamp=timestamp,
                     notes=fill.reason,
-                )
+                ) #reduces cash, creates position, records trade, updates holdings
                 self._open_entries[trade.symbol] = (entry_bar_date, fill.fill_price)
                 return trade, fill.reason
 
@@ -266,6 +285,71 @@ def compute_backtest_metrics(portfolio: Portfolio) -> BacktestMetrics:
         total_trades=int(trade_stats["total_trades"]),
         ending_equity=ending_equity,
         total_return=total_return,
+    )
+
+
+def _reset_portfolio_clock(portfolio: Portfolio, timestamp: Any) -> None:
+    portfolio.equity_curve.clear()
+    portfolio.peak_equity = portfolio.get_total_value()
+    portfolio.current_drawdown = 0.0
+    portfolio.update_market_prices({}, timestamp=_utc_timestamp(timestamp))
+
+
+def _pipeline_error_decision(error: str) -> OrchestratorDecision: #if system fails to produce a usable decision, return a fallback decision with HOLD action and 0 confidence
+    from agent_schema import AnalystEvidence, AnalystSignal, MacroRegime, RiskDecision
+
+    macro = MacroRegime(
+        as_of_date="1970-01-01",
+        regime="UNCERTAIN",
+        confidence=0.0,
+        cycle_stage="contraction",
+        fed_stance="neutral",
+        analyst_buy_threshold=1.0,
+        warning_count=1,
+        warning_signals=[error],
+        supportive_signals=[],
+        metrics={},
+        reasoning=f"Backtest fallback because {error}",
+        sectors_to_favor=[],
+        sectors_to_avoid=[],
+    )
+    analyst = AnalystSignal(
+        signal="HOLD",
+        confidence=0.0,
+        thesis=f"Backtest fallback HOLD because {error}",
+        catalyst="Pipeline failed before a usable decision was produced.",
+        invalidation_condition="Retry once the pipeline error is resolved.",
+        timeframe_days=1,
+        supporting_evidence=[
+            AnalystEvidence(category="macro", observation=error, implication="No trade emitted.")
+        ],
+    )
+    risk = RiskDecision(
+        approved=False,
+        size_adjustment=0.0,
+        reasoning=f"Pipeline error fallback veto: {error}",
+        stress_scenario="No new exposure added.",
+        veto_reason=error,
+    )
+    order = ExecutionOrder(
+        action="HOLD",
+        quantity=0.0,
+        order_type="market",
+        limit_price=None,
+        sizing_rationale="Pipeline error fallback.",
+        timing_notes="No order submitted because the pipeline raised.",
+        simulation_mode=True,
+    )
+    return OrchestratorDecision(
+        final_action="HOLD",
+        weighted_score=0.0,
+        macro_regime=macro,
+        analyst_signal=analyst,
+        risk_decision=risk,
+        execution_order=order,
+        agent_weights={},
+        signal_values={},
+        reasoning_chain={"error": error, "failed_node": "backtest_pipeline"},
     )
 
 

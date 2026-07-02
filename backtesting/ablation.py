@@ -10,6 +10,7 @@ import pandas as pd
 
 from agent_schema import AnalystSignal, ExecutionOrder, MacroRegime, MarketSnapshot, RiskDecision
 from agents import LangGraphTradingPipeline, Orchestrator, OrchestratorConfig
+from decision_logging import DecisionLogger
 from agents.execution import ExecutionAgent
 from agents.macro_watcher import MacroWatcherAgent
 from agents.risk_manager import RiskManagerAgent
@@ -143,6 +144,7 @@ def build_ablation_pipeline(
     execution_agent: Any | None = None,
     analyst_cache: AnalystResponseCache | None = None,
     orchestrator_config: OrchestratorConfig | None = None,
+    logger: DecisionLogger | None = None,
 ) -> LangGraphTradingPipeline:
     """Wire a LangGraph pipeline with null agents where the ablation disables them."""
     base_config = orchestrator_config or OrchestratorConfig()
@@ -167,7 +169,7 @@ def build_ablation_pipeline(
         analyst=analyst,
         risk_manager=risk or RiskManagerAgent(),
         execution_agent=execution_agent or ExecutionAgent(),
-        logger=None,
+        logger=logger,
         config=base_config,
     )
     return LangGraphTradingPipeline(orchestrator)

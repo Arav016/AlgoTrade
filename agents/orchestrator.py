@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -222,11 +222,12 @@ class Orchestrator:
         exit_bar_date: str | date | datetime,
         realized_return: float,
     ) -> dict[str, float]:
-        """Record a completed trade outcome and adapt weights on cadence.
+        """Evaluate one completed trade and adapt weights on cadence.
 
-        The backtest engine calls this after it has simulated entry, exit, and
-        realized return. The orchestrator records which entry-time agent signals
-        were correct, but it does not fill orders or compute portfolio metrics.
+        The backtest engine calls this after it has simulated both entry and
+        exit. The orchestrator looks up the entry-time prediction record,
+        scores each agent by whether its directional signal matched the realized
+        return, and updates weights after ``update_window`` completed outcomes.
         """
         prediction = self._find_pending_prediction(symbol, entry_bar_date)
         if prediction is None:
@@ -242,12 +243,33 @@ class Orchestrator:
         prediction["exit_bar_date"] = _date_key(exit_bar_date)
         prediction["realized_return"] = realized
         prediction["correctness"] = correctness
+        prediction["evaluated_at"] = datetime.now(timezone.utc).isoformat()
         self._completed_outcomes_since_update += 1
 
         if self._completed_outcomes_since_update >= self.config.update_window:
             self.update_agent_weights(exit_bar_date, "scheduled_adaptive_update")
             self._completed_outcomes_since_update = 0
         return dict(self.agent_weights)
+
+    def discard_prediction(
+        self,
+        symbol: str,
+        bar_date: str | date | datetime,
+        reason: str = "order_not_filled",
+    ) -> bool:
+        """Remove an entry prediction when the intended order never filled."""
+        prediction = self._find_pending_prediction(symbol, bar_date)
+        if prediction is None:
+            return False
+        prediction["discarded_reason"] = reason
+        self._pending_predictions = [
+            item for item in self._pending_predictions if item is not prediction
+        ]
+        return True
+
+    def pending_predictions(self) -> list[dict[str, Any]]:
+        """Return a copy of unevaluated entry records for debugging/tests."""
+        return [dict(item) for item in self._pending_predictions]
 
     def record_outcome(
         self,
@@ -372,12 +394,17 @@ class Orchestrator:
         signal_values: Mapping[str, float],
         final_action: str,
     ) -> None:
+        normalized_action = str(final_action).strip().upper()
+        if normalized_action not in {"BUY", "SELL"}:
+            return
         self._pending_predictions.append(
             {
                 "symbol": _normalize_symbol(symbol),
                 "bar_date": _date_key(bar_date),
                 "signal_values": dict(signal_values),
-                "final_action": final_action,
+                "final_action": normalized_action,
+                "agent_weights_at_entry": dict(self.agent_weights),
+                "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
 
@@ -446,7 +473,7 @@ class Orchestrator:
     ) -> None:
         if self.logger is None:
             return
-        log_date = bar_date or datetime.utcnow().date()
+        log_date = bar_date or datetime.now(timezone.utc).date()
         self.logger.log_agent_weights(
             bar_date=log_date,
             weights=dict(self.agent_weights),

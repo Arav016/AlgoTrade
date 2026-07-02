@@ -12,18 +12,15 @@ from agent_schema import AnalystEvidence, AnalystSignal, ExecutionOrder, MacroRe
 from portfolio.tracker import Portfolio, Position
 
 from .orchestrator import Orchestrator, OrchestratorDecision
+from langgraph.graph import END, StateGraph
 
 log = logging.getLogger(__name__)
 
-try:
-    from langgraph.graph import END, StateGraph
-except ImportError:  # pragma: no cover - exercised indirectly by fallback tests.
-    END = "__end__"
-    StateGraph = None
+
 
 
 @dataclass(frozen=True)
-class PositionSnapshot:
+class PositionSnapshot: #specific ticker
     """Serializable position view for graph state."""
 
     symbol: str
@@ -51,7 +48,7 @@ class PositionSnapshot:
 
 
 @dataclass(frozen=True)
-class PortfolioSnapshot:
+class PortfolioSnapshot: #whole portfolio
     """Frozen portfolio view safe to pass through graph state."""
 
     cash: float
@@ -126,7 +123,7 @@ class LangGraphTradingPipeline:
 
     def __init__(self, orchestrator: Orchestrator | None = None) -> None:
         self.orchestrator = orchestrator or Orchestrator()
-        self.build_result = build_trading_graph(self)
+        self.build_result = build_trading_graph(self) #start building graphs
         self.graph = self.build_result.graph
         self._warned_no_logger = False
         self.log_graph_metadata()
@@ -159,7 +156,7 @@ class LangGraphTradingPipeline:
         entry_bar_date: str | date | datetime,
         exit_bar_date: str | date | datetime,
         realized_return: float,
-    ) -> dict[str, float]:
+    ) -> dict[str, float]: #update agent weights after a trade is completed
         """Delegate post-trade outcome recording to the adaptive orchestrator."""
         return self.orchestrator.record_trade_outcome(
             symbol,
@@ -167,6 +164,18 @@ class LangGraphTradingPipeline:
             exit_bar_date,
             realized_return,
         )
+
+    def discard_prediction(
+        self,
+        symbol: str,
+        bar_date: str | date | datetime,
+        reason: str = "order_not_filled",
+    ) -> bool:
+        """Discard an entry record when fill simulation does not execute it."""
+        discard = getattr(self.orchestrator, "discard_prediction", None)
+        if not callable(discard):
+            return False
+        return bool(discard(symbol, bar_date, reason))
 
     def update_agent_weights(
         self,
