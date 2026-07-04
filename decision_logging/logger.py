@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import json
 import sqlite3
@@ -12,7 +12,7 @@ from typing import Any
 import pandas as pd
 
 
-DEFAULT_LOG_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "cache" / "decisions.db"
+DEFAULT_LOG_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "cache" / "logs" / "decisions.db"
 
 
 class DecisionLogger:
@@ -511,3 +511,4 @@ def _nullable_float(value: float | None) -> float | None:
     if value is None:
         return None
     return float(value)
+

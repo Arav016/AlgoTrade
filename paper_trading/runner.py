@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import time
@@ -26,7 +26,7 @@ class PaperTradingConfig:
 
     tickers: tuple[str, ...]
     sectors: Mapping[str, str] = field(default_factory=dict)
-    cache_db: Path = Path("data/cache/algotrade.db")
+    cache_db: Path = Path("data/cache/market/algotrade.db")
     lookback_days: int = 120
     market_open_hour: int = 9
     market_open_minute: int = 35

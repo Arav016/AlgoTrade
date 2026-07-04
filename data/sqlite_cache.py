@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import sqlite3
@@ -9,7 +9,7 @@ from typing import Any
 import pandas as pd
 
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / "cache" / "algotrade.db"
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "cache" / "market" / "algotrade.db"
 SCHEMA_VERSION = 2
 _DAILY_INTERVALS = {"1d", "1wk", "1mo", "3mo"}
 
@@ -754,3 +754,4 @@ def main(argv: Iterable[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
