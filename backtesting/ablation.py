@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Mapping
@@ -196,10 +196,13 @@ class AblationRunner:
         earnings_records: list[Mapping[str, Any]] | None = None,
         symbol_sector: str = "UNKNOWN",
         sector_by_symbol: Mapping[str, str] | None = None,
+        progress_callback: Callable[[AblationConfig, Mapping[str, Any]], None] | None = None,
     ) -> tuple[pd.DataFrame, dict[str, BacktestResult]]:
         results: dict[str, BacktestResult] = {}
         rows: list[dict[str, Any]] = []
         for config in self.configs:
+            if progress_callback is not None:
+                progress_callback(config, {"event": "ablation_config_started", "strategy": config.name})
             engine = BacktestEngine(
                 self.pipeline_factory(config),
                 config=self.backtest_config,
@@ -211,7 +214,24 @@ class AblationRunner:
                 earnings_records=earnings_records,
                 symbol_sector=symbol_sector,
                 sector_by_symbol=sector_by_symbol,
+                progress_callback=(
+                    (lambda event, config=config: progress_callback(config, event))
+                    if progress_callback is not None
+                    else None
+                ),
             )
+            if progress_callback is not None:
+                progress_callback(
+                    config,
+                    {
+                        "event": "ablation_config_finished",
+                        "strategy": config.name,
+                        "trades": result.metrics.total_trades,
+                        "sharpe": result.metrics.sharpe,
+                        "max_drawdown": result.metrics.max_drawdown,
+                        "ending_equity": result.metrics.ending_equity,
+                    },
+                )
             results[config.name] = result
             rows.append(
                 {

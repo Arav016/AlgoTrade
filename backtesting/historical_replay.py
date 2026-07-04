@@ -1,0 +1,525 @@
+﻿from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from agents import AnalystAgent, MacroWatcherAgent, OrchestratorConfig
+from backtesting import (
+    AblationConfig,
+    AnalystResponseCache,
+    BacktestConfig,
+    BacktestEngine,
+    build_ablation_pipeline,
+)
+from backtesting.run_paths import (
+    config_jsonable,
+    default_llm_cache_path,
+    default_market_cache_db,
+    historical_replay_run_dir,
+    make_run_id,
+)
+from data.fred_fetcher import DEFAULT_MACRO_SERIES, get_many_macro_series_cached
+from data.sqlite_cache import SQLiteCache
+from data.yfinance_fetcher import detect_gaps, get_fundamentals_cached, get_ohlcv_cached
+from decision_logging import DecisionLogger
+from portfolio.tracker import Portfolio, Trade
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _build_parser().parse_args(argv)
+    config = _ReplayConfig.from_args(args)
+    result = run_historical_replay(config)
+    print(_summary_text(result))
+
+
+def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
+    """Run one full-system historical replay and write all result artifacts."""
+    _validate_replay_dates(config.start, config.end)
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    _log_step(config, f"Starting replay for {config.symbol} from {config.start} to {config.end}.")
+
+    cache = SQLiteCache(config.cache_db)
+    _log_step(config, "Loading OHLCV data from cache/yfinance.")
+    ohlcv = get_ohlcv_cached(
+        config.symbol,
+        config.start,
+        config.end,
+        cache=cache,
+    )
+    if ohlcv.empty:
+        raise RuntimeError(f"{config.symbol}: no OHLCV data available for replay.")
+
+    ohlcv = _prepare_replay_ohlcv(config.symbol, ohlcv)
+    quality = _data_quality_summary(ohlcv)
+    _assert_no_future_rows(ohlcv)
+    _log_step(config, f"Loaded {quality['rows']} OHLCV bars: {quality['first_bar']} to {quality['last_bar']}.")
+
+    macro_start = _macro_start(config.start, config.macro_lookback_days)
+    _log_step(config, f"Loading FRED macro series from {macro_start} to {config.end} for macro lookback.")
+    macro_series = get_many_macro_series_cached(
+        DEFAULT_MACRO_SERIES,
+        start=macro_start,
+        end=config.end,
+        cache=cache,
+    )
+    macro_watcher = MacroWatcherAgent(series_by_id=macro_series)
+    _log_step(config, f"Loaded {len(macro_series)} macro series.")
+    if config.include_fundamentals:
+        _log_step(config, "Loading fundamentals from cache/yfinance.")
+    fundamentals = (
+        get_fundamentals_cached(config.symbol, cache=cache)
+        if config.include_fundamentals
+        else {}
+    )
+
+    logger = DecisionLogger(config.decision_db)
+    _log_step(config, "Building full-system LangGraph pipeline.")
+    pipeline = build_ablation_pipeline(
+        AblationConfig("historical_replay", True, True, True),
+        analyst_agent=AnalystAgent(),
+        macro_watcher=macro_watcher,
+        analyst_cache=AnalystResponseCache(config.llm_cache),
+        orchestrator_config=OrchestratorConfig(),
+        logger=logger,
+    )
+    engine = BacktestEngine(
+        pipeline,
+        BacktestConfig(
+            starting_cash=config.cash,
+            market_slippage_bps=config.slippage_bps,
+            commission_per_trade=config.commission,
+            minimum_history=config.minimum_history,
+            target_position_pct=config.target_position_pct,
+        ),
+    )
+    _log_step(config, "Running bar-by-bar replay through agents, consensus, risk, execution, and portfolio accounting.")
+    result = engine.run(
+        config.symbol,
+        ohlcv,
+        fundamentals=fundamentals,
+        symbol_sector=config.sector,
+        sector_by_symbol={config.symbol: config.sector},
+        progress_callback=None if config.quiet else _progress_printer(config.progress_every),
+    )
+
+    _log_step(config, "Writing metrics, decisions, trades, returns, and report artifacts.")
+    artifacts = _write_artifacts(config, result, quality)
+    return {
+        "config": asdict(config),
+        "metrics": _metrics_payload(result, quality),
+        "artifacts": {key: str(path) for key, path in artifacts.items() if path is not None},
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Replay historical OHLCV bars through the full AlphaSwarm agent pipeline.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--symbol", default="AAPL", help="Ticker to replay.")
+    parser.add_argument("--start", required=True, help="Inclusive start date, YYYY-MM-DD.")
+    parser.add_argument("--end", required=True, help="Exclusive end date, YYYY-MM-DD.")
+    parser.add_argument("--sector", default="Technology", help="Sector label for risk checks.")
+    parser.add_argument("--cash", type=float, default=100_000.0, help="Starting simulated cash.")
+    parser.add_argument("--slippage-bps", type=float, default=5.0, help="Market-order slippage in basis points.")
+    parser.add_argument("--commission", type=float, default=0.0, help="Commission charged per filled trade.")
+    parser.add_argument("--minimum-history", type=int, default=50, help="Warm-up bars required before agents receive snapshots.")
+    parser.add_argument("--target-position-pct", type=float, default=None, help="Optional target position size as a fraction of equity.")
+    parser.add_argument("--include-fundamentals", action="store_true", help="Fetch/cache yfinance fundamentals before replay.")
+    parser.add_argument("--cache-db", type=Path, default=default_market_cache_db(), help="SQLite market-data cache.")
+    parser.add_argument("--decision-db", type=Path, default=None, help="SQLite decision log. Defaults to decision_log.db inside the run folder.")
+    parser.add_argument("--llm-cache", type=Path, default=default_llm_cache_path(), help="Analyst LLM response cache.")
+    parser.add_argument("--macro-lookback-days", type=int, default=800, help="Extra FRED macro history loaded before the replay start date.")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Run artifact directory. Defaults to data/cache/runs/historical_replay/SYMBOL/DATE_RANGE/RUN_ID.")
+    parser.add_argument("--run-id", default=None, help="Optional run id used as the final artifact folder name.")
+    parser.add_argument("--skip-chart", action="store_true", help="Skip optional matplotlib equity chart generation.")
+    parser.add_argument("--quiet", action="store_true", help="Suppress progress output while replay runs.")
+    parser.add_argument("--progress-every", type=int, default=5, help="Print one bar progress line every N bars.")
+    return parser
+
+
+@dataclass(frozen=True)
+class _ReplayConfig:
+    symbol: str
+    start: str
+    end: str
+    sector: str
+    cash: float
+    slippage_bps: float
+    commission: float
+    minimum_history: int
+    target_position_pct: float | None
+    include_fundamentals: bool
+    run_id: str
+    cache_db: Path
+    decision_db: Path
+    llm_cache: Path
+    macro_lookback_days: int
+    output_dir: Path
+    skip_chart: bool
+    quiet: bool
+    progress_every: int
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> _ReplayConfig:
+        symbol = str(args.symbol).strip().upper()
+        if not symbol:
+            raise ValueError("--symbol cannot be empty.")
+        if args.cash <= 0:
+            raise ValueError("--cash must be positive.")
+        if args.slippage_bps < 0:
+            raise ValueError("--slippage-bps cannot be negative.")
+        if args.commission < 0:
+            raise ValueError("--commission cannot be negative.")
+        if args.target_position_pct is not None and not 0 < args.target_position_pct <= 1:
+            raise ValueError("--target-position-pct must be between 0 and 1.")
+        run_id = args.run_id or make_run_id()
+        output_dir = args.output_dir or historical_replay_run_dir(
+            symbol,
+            args.start,
+            args.end,
+            run_id,
+        )
+        decision_db = args.decision_db or output_dir / "decision_log.db"
+        return cls(
+            symbol=symbol,
+            start=args.start,
+            end=args.end,
+            sector=str(args.sector).strip() or "UNKNOWN",
+            cash=float(args.cash),
+            slippage_bps=float(args.slippage_bps),
+            commission=float(args.commission),
+            minimum_history=int(args.minimum_history),
+            target_position_pct=args.target_position_pct,
+            include_fundamentals=bool(args.include_fundamentals),
+            run_id=run_id,
+            cache_db=args.cache_db,
+            decision_db=decision_db,
+            llm_cache=args.llm_cache,
+            macro_lookback_days=max(0, int(args.macro_lookback_days)),
+            output_dir=output_dir,
+            skip_chart=bool(args.skip_chart),
+            quiet=bool(args.quiet),
+            progress_every=max(1, int(args.progress_every)),
+        )
+
+
+def _prepare_replay_ohlcv(symbol: str, ohlcv: pd.DataFrame) -> pd.DataFrame:
+    frame = ohlcv.copy()
+    frame.index = pd.to_datetime(frame.index).normalize()
+    frame = frame.loc[~frame.index.duplicated(keep="last")].sort_index()
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - {str(column).lower() for column in frame.columns}
+    if missing:
+        raise ValueError(f"{symbol}: OHLCV missing required columns {sorted(missing)}.")
+    if frame.index.is_monotonic_increasing is False:
+        raise ValueError(f"{symbol}: OHLCV must be sorted chronologically.")
+    return frame
+
+
+def _data_quality_summary(ohlcv: pd.DataFrame) -> dict[str, Any]:
+    required = ["open", "high", "low", "close", "volume"]
+    frame = ohlcv.rename(columns={column: str(column).lower() for column in ohlcv.columns})
+    gaps = detect_gaps(frame, interval="1d")
+    return {
+        "rows": int(len(frame)),
+        "first_bar": frame.index.min().date().isoformat(),
+        "last_bar": frame.index.max().date().isoformat(),
+        "missing_values": {
+            column: int(frame[column].isna().sum())
+            for column in required
+            if column in frame
+        },
+        "business_day_gaps": [
+            [start.date().isoformat(), end.date().isoformat()]
+            for start, end in gaps
+        ],
+    }
+
+
+
+def _macro_start(start: str, lookback_days: int) -> str:
+    return (date.fromisoformat(start) - timedelta(days=max(0, int(lookback_days)))).isoformat()
+def _validate_replay_dates(start: str, end: str) -> None:
+    start_date = date.fromisoformat(start)
+    end_date = date.fromisoformat(end)
+    if start_date >= end_date:
+        raise ValueError("--start must be before --end.")
+    latest_allowed_end = date.today() + timedelta(days=1)
+    if end_date > latest_allowed_end:
+        raise ValueError(
+            "--end is too far in the future for historical replay. "
+            f"Use {latest_allowed_end.isoformat()} or earlier."
+        )
+
+
+def _assert_no_future_rows(ohlcv: pd.DataFrame) -> None:
+    today = pd.Timestamp(date.today())
+    future_rows = pd.to_datetime(ohlcv.index).normalize() > today
+    if future_rows.any():
+        first = pd.Timestamp(ohlcv.index[future_rows][0]).date().isoformat()
+        raise ValueError(f"OHLCV contains future row {first}; replay aborted.")
+
+
+def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]) -> dict[str, Path | None]:
+    metrics_path = config.output_dir / "metrics.csv"
+    metrics_json_path = config.output_dir / "metrics.json"
+    events_path = config.output_dir / "events.csv"
+    decisions_path = config.output_dir / "decisions.csv"
+    trades_path = config.output_dir / "trades.csv"
+    equity_path = config.output_dir / "equity_curve.csv"
+    returns_path = config.output_dir / "returns.csv"
+    report_path = config.output_dir / "report.md"
+    config_path = config.output_dir / "config.json"
+
+    payload = _metrics_payload(result, quality)
+    pd.DataFrame([payload]).to_csv(metrics_path, index=False)
+    metrics_json_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    config_path.write_text(json.dumps(config_jsonable(asdict(config)), indent=2, sort_keys=True), encoding="utf-8")
+    pd.DataFrame([asdict(event) for event in result.events]).to_csv(events_path, index=False)
+    result.decisions.to_csv(decisions_path, index=False)
+    _trades_frame(result.portfolio).to_csv(trades_path, index=False)
+    equity_curve = result.portfolio.get_equity_curve()
+    equity_curve.to_csv(equity_path, index=False)
+    result.portfolio.get_returns_series(frequency=None).to_frame().to_csv(returns_path)
+    chart_path = None if config.skip_chart else _write_equity_chart(equity_curve, config.output_dir / "equity_curve.png")
+    report_path.write_text(_report_markdown(config, payload, quality, chart_path), encoding="utf-8")
+    return {
+        "metrics_csv": metrics_path,
+        "metrics_json": metrics_json_path,
+        "config_json": config_path,
+        "decision_log_db": config.decision_db,
+        "events_csv": events_path,
+        "decisions_csv": decisions_path,
+        "trades_csv": trades_path,
+        "equity_curve_csv": equity_path,
+        "returns_csv": returns_path,
+        "equity_chart": chart_path,
+        "report_md": report_path,
+    }
+
+
+def _metrics_payload(result: Any, quality: dict[str, Any]) -> dict[str, Any]:
+    stats = result.portfolio.get_trade_stats()
+    return {
+        "symbol": result.symbol,
+        "total_return": result.metrics.total_return,
+        "annual_return": result.metrics.annual_return,
+        "sharpe": result.metrics.sharpe,
+        "sortino": result.metrics.sortino,
+        "max_drawdown": result.metrics.max_drawdown,
+        "win_rate": result.metrics.win_rate,
+        "profit_factor": stats["profit_factor"],
+        "total_trades": result.metrics.total_trades,
+        "ending_equity": result.metrics.ending_equity,
+        "net_realized_pnl": stats["net_realized_pnl"],
+        "business_day_gaps": len(quality["business_day_gaps"]),
+        "bars_loaded": quality["rows"],
+    }
+
+
+def _trades_frame(portfolio: Portfolio) -> pd.DataFrame:
+    rows = [_trade_payload(trade) for trade in portfolio.trade_history]
+    columns = [
+        "timestamp",
+        "symbol",
+        "side",
+        "quantity",
+        "price",
+        "commission",
+        "cash_delta",
+        "realized_pnl",
+        "notes",
+    ]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _trade_payload(trade: Trade) -> dict[str, Any]:
+    return {
+        "timestamp": trade.timestamp.isoformat(),
+        "symbol": trade.symbol,
+        "side": trade.side,
+        "quantity": trade.quantity,
+        "price": trade.price,
+        "commission": trade.commission,
+        "cash_delta": trade.cash_delta,
+        "realized_pnl": trade.realized_pnl,
+        "notes": trade.notes,
+    }
+
+
+def _write_equity_chart(equity_curve: pd.DataFrame, output_path: Path) -> Path | None:
+    if equity_curve.empty:
+        return None
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    frame = equity_curve.copy()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"])
+    fig, axis = plt.subplots(figsize=(10, 5))
+    axis.plot(frame["timestamp"], frame["total_equity"], linewidth=1.8)
+    axis.set_title("Historical Replay Equity Curve")
+    axis.set_xlabel("Date")
+    axis.set_ylabel("Total Equity")
+    axis.grid(True, alpha=0.25)
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=140)
+    plt.close(fig)
+    return output_path
+
+
+def _report_markdown(
+    config: _ReplayConfig,
+    metrics: dict[str, Any],
+    quality: dict[str, Any],
+    chart_path: Path | None,
+) -> str:
+    chart_line = f"\n![Equity Curve]({chart_path.name})\n" if chart_path is not None else ""
+    return f"""# Historical Replay Report
+
+## Run
+
+- Symbol: {config.symbol}
+- Period: {config.start} to {config.end} using Yahoo's exclusive end-date convention
+- Macro lookback: {config.macro_lookback_days} calendar days before replay start
+- Starting cash: ${config.cash:,.2f}
+- Slippage: {config.slippage_bps:.2f} bps
+- Commission per trade: ${config.commission:,.2f}
+
+## Data Quality
+
+- Bars loaded: {quality["rows"]}
+- First bar: {quality["first_bar"]}
+- Last bar: {quality["last_bar"]}
+- Business-day gap groups: {len(quality["business_day_gaps"])}
+- Missing required values: {quality["missing_values"]}
+
+## Performance
+
+- Total return: {metrics["total_return"]:.2%}
+- Annual return: {metrics["annual_return"]:.2%}
+- Sharpe: {metrics["sharpe"]:.2f}
+- Sortino: {metrics["sortino"]:.2f}
+- Max drawdown: {metrics["max_drawdown"]:.2%}
+- Win rate: {metrics["win_rate"]:.2%}
+- Profit factor: {_format_optional_float(metrics["profit_factor"])}
+- Trades: {metrics["total_trades"]}
+- Ending equity: ${metrics["ending_equity"]:,.2f}
+{chart_line}
+## Replay Guarantees
+
+- Agents receive one warmed MarketSnapshot per bar.
+- Fill simulation uses the next bar's open plus configured slippage.
+- Indicators are computed from historical rolling/EMA calculations and the engine iterates chronologically.
+- Decisions, agent outputs, and portfolio snapshots are also persisted to SQLite.
+"""
+
+
+
+def _log_step(config: _ReplayConfig, message: str) -> None:
+    if config.quiet:
+        return
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def _progress_printer(progress_every: int):
+    every = max(1, int(progress_every))
+
+    def handle(event: dict[str, Any]) -> None:
+        kind = event.get("event")
+        if kind == "backtest_started":
+            print(
+                f"[{datetime.now().strftime('%H:%M:%S')}] Backtest engine warmed indicators: "
+                f"{event.get('bars', 0)} tradable bars "
+                f"({event.get('first_bar')} to {event.get('last_bar')}).",
+                flush=True,
+            )
+            return
+        if kind == "bar_started":
+            index = int(event.get("bar_index", 0))
+            total = int(event.get("total_bars", 0))
+            if index == 1 or index % every == 0 or index == total:
+                print(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] Bar {index}/{total} "
+                    f"{event.get('bar_date')}: close={float(event.get('close', 0.0)):.2f}, "
+                    f"equity={float(event.get('equity', 0.0)):.2f}, "
+                    f"positions={event.get('positions', 0)}",
+                    flush=True,
+                )
+            return
+        if kind == "bar_finished":
+            index = int(event.get("bar_index", 0))
+            total = int(event.get("total_bars", 0))
+            filled = bool(event.get("filled"))
+            error = event.get("error")
+            action = str(event.get("final_action", "HOLD"))
+            should_print = filled or error or action != "HOLD" or index % every == 0 or index == total
+            if should_print:
+                fill_text = "filled" if filled else "not filled"
+                print(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] Decision {index}/{total} "
+                    f"{event.get('bar_date')}: final={action}, order={event.get('order_action')}, "
+                    f"{fill_text}, score={float(event.get('weighted_score', 0.0)):.3f}, "
+                    f"equity={float(event.get('equity', 0.0)):.2f}",
+                    flush=True,
+                )
+                if error:
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}]   error: {error}", flush=True)
+            return
+        if kind == "backtest_finished":
+            print(
+                f"[{datetime.now().strftime('%H:%M:%S')}] Replay loop finished: "
+                f"trades={event.get('trades')}, return={float(event.get('total_return', 0.0)):.2%}, "
+                f"sharpe={float(event.get('sharpe', 0.0)):.2f}, "
+                f"max_dd={float(event.get('max_drawdown', 0.0)):.2%}",
+                flush=True,
+            )
+
+    return handle
+def _format_optional_float(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):.2f}"
+
+
+def _summary_text(result: dict[str, Any]) -> str:
+    metrics = result["metrics"]
+    artifacts = result["artifacts"]
+    report_path = Path(artifacts["report_md"])
+    return (
+        "Historical replay complete\n"
+        f"  Symbol: {metrics['symbol']}\n"
+        f"  Total return: {metrics['total_return']:.2%}\n"
+        f"  Sharpe: {metrics['sharpe']:.2f}\n"
+        f"  Max drawdown: {metrics['max_drawdown']:.2%}\n"
+        f"  Trades: {metrics['total_trades']}\n"
+        f"  Run folder: {report_path.parent}\n"
+        f"  Report: {report_path}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+

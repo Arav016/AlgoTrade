@@ -1,7 +1,7 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -91,6 +91,7 @@ class BacktestEngine:
         sector_by_symbol: Mapping[str, str] | None = None,
         atr_30d_average: float | None = None,
         macro_regime: Any = None,
+        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> BacktestResult:
         """Run a chronological daily-bar backtest for one symbol."""
         clean_ohlcv = _prepare_ohlcv(ohlcv)
@@ -110,7 +111,18 @@ class BacktestEngine:
         decisions: list[dict[str, Any]] = []
 
         snapshot_dates = [pd.Timestamp(s.timestamp).normalize() for s in snapshots]
-        for bar_date, next_date in zip(snapshot_dates[:-1], snapshot_dates[1:]):
+        total_bars = max(0, len(snapshot_dates) - 1)
+        _emit_progress(
+            progress_callback,
+            {
+                "event": "backtest_started",
+                "symbol": symbol.strip().upper(),
+                "bars": total_bars,
+                "first_bar": snapshot_dates[0].date().isoformat() if snapshot_dates else None,
+                "last_bar": snapshot_dates[-1].date().isoformat() if snapshot_dates else None,
+            },
+        )
+        for index, (bar_date, next_date) in enumerate(zip(snapshot_dates[:-1], snapshot_dates[1:]), start=1):
             snapshot = snapshot_by_date[bar_date] #retrieves all features for current day
             next_bar = ohlcv_by_date.loc[next_date] 
             portfolio.update_market_prices(
@@ -132,6 +144,21 @@ class BacktestEngine:
             if macro_regime is not None:
                 state["macro_regime"] = macro_regime
 
+            _emit_progress(
+                progress_callback,
+                {
+                    "event": "bar_started",
+                    "symbol": snapshot.symbol,
+                    "bar_index": index,
+                    "total_bars": total_bars,
+                    "bar_date": bar_date.date().isoformat(),
+                    "next_fill_date": next_date.date().isoformat(),
+                    "close": float(snapshot.close),
+                    "cash": float(portfolio.get_cash()),
+                    "equity": float(portfolio.get_total_value()),
+                    "positions": len(portfolio.positions),
+                },
+            )
             try:
                 final_state = self.pipeline.invoke(state)
                 decision = final_state["decision"]
@@ -193,9 +220,42 @@ class BacktestEngine:
                     "error": event.error,
                 }
             )
+            _emit_progress(
+                progress_callback,
+                {
+                    "event": "bar_finished",
+                    "symbol": snapshot.symbol,
+                    "bar_index": index,
+                    "total_bars": total_bars,
+                    "bar_date": event.bar_date,
+                    "final_action": event.final_action,
+                    "order_action": event.action,
+                    "filled": event.filled,
+                    "fill_price": event.fill_price,
+                    "fill_reason": event.fill_reason,
+                    "weighted_score": event.weighted_score,
+                    "cash": float(portfolio.get_cash()),
+                    "equity": float(portfolio.get_total_value()),
+                    "positions": len(portfolio.positions),
+                    "error": event.error,
+                },
+            )
 
         equity_curve = portfolio.get_equity_curve()
         metrics = compute_backtest_metrics(portfolio)
+        _emit_progress(
+            progress_callback,
+            {
+                "event": "backtest_finished",
+                "symbol": symbol.strip().upper(),
+                "bars": total_bars,
+                "ending_equity": metrics.ending_equity,
+                "total_return": metrics.total_return,
+                "sharpe": metrics.sharpe,
+                "max_drawdown": metrics.max_drawdown,
+                "trades": metrics.total_trades,
+            },
+        )
         return BacktestResult(
             symbol=symbol.strip().upper(),
             portfolio=portfolio,
@@ -360,6 +420,15 @@ def _utc_timestamp(value: Any) -> datetime:
     else:
         timestamp = timestamp.tz_convert(timezone.utc)
     return timestamp.to_pydatetime()
+def _emit_progress(
+    progress_callback: Callable[[Mapping[str, Any]], None] | None,
+    payload: Mapping[str, Any],
+) -> None:
+    if progress_callback is None:
+        return
+    progress_callback(payload)
+
+
 def _prepare_ohlcv(ohlcv: pd.DataFrame) -> pd.DataFrame:
     frame = ohlcv.copy()
     frame.index = pd.to_datetime(frame.index).normalize()
@@ -402,3 +471,7 @@ def _annualized_return(equity_curve: pd.DataFrame, total_return: float) -> float
     if years <= 0:
         return total_return
     return float((1.0 + total_return) ** (1.0 / years) - 1.0)
+
+
+
+
