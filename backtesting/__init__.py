@@ -21,6 +21,7 @@ from .engine import (
     compute_backtest_metrics,
 )
 from .fill_simulator import BacktestFill, simulate_order_fill
+from .position_manager import PositionExitConfig, PositionExitRecommendation, PositionManager
 
 __all__ = [
     "AblationConfig",
@@ -37,6 +38,9 @@ __all__ = [
     "DEFAULT_ABLATIONS",
     "NullMacroWatcher",
     "NullRiskManager",
+    "PositionExitConfig",
+    "PositionExitRecommendation",
+    "PositionManager",
     "RiskDecisionResponseCache",
     "build_ablation_pipeline",
     "compute_backtest_metrics",

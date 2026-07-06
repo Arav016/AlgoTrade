@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 import time
@@ -12,10 +12,12 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from dotenv import load_dotenv
 
+from agent_schema import ExecutionOrder
 from agents import LangGraphTradingPipeline, PortfolioSnapshot, PositionSnapshot
 from analysis import compute_market_snapshot
 from data.sqlite_cache import SQLiteCache
 from data.yfinance_fetcher import fetch_fundamentals, get_ohlcv_cached
+from backtesting import PositionExitConfig, PositionExitRecommendation, PositionManager
 
 from .alpaca_client import AlpacaAPIError, AlpacaPaperClient, PAPER_TRADING_ENV_FLAG
 
@@ -35,6 +37,7 @@ class PaperTradingConfig:
     atr_30d_average: float | None = None
     target_position_pct: float | None = None
     sleep_check_seconds: int = 60
+    position_exit_config: PositionExitConfig = field(default_factory=PositionExitConfig)
 
     def normalized_tickers(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(ticker.strip().upper() for ticker in self.tickers if ticker.strip()))
@@ -69,6 +72,7 @@ class PaperTradingRunner:
         self.client = client
         self.pipeline = pipeline
         self.config = config
+        self.position_manager = PositionManager(config.position_exit_config)
         self.fundamentals_loader = fundamentals_loader or _default_fundamentals_loader
 
     @classmethod
@@ -94,6 +98,27 @@ class PaperTradingRunner:
             try:
                 ohlcv = self._load_recent_ohlcv(symbol, cycle_date)
                 snapshot = compute_market_snapshot(symbol, ohlcv)
+                exit_recommendation = self.position_manager.evaluate(
+                    symbol,
+                    snapshot,
+                    portfolio_snapshot,
+                )
+                if exit_recommendation.action != "HOLD":
+                    order = _mechanical_exit_order(symbol, portfolio_snapshot, exit_recommendation)
+                    submit = self.client.submit_order(symbol, order)
+                    results.append(
+                        PaperTradingResult(
+                            symbol=symbol,
+                            bar_date=pd.Timestamp(snapshot.timestamp).date().isoformat(),
+                            final_action=order.action,
+                            order_action=order.action,
+                            submitted_order_id=submit.order_id,
+                            submitted_status=submit.status,
+                            error=None,
+                        )
+                    )
+                    continue
+
                 fundamentals = (
                     dict(self.fundamentals_loader(symbol))
                     if self.config.include_fundamentals
@@ -171,6 +196,42 @@ class PaperTradingRunner:
             raise ValueError(f"No recent OHLCV data available for {symbol}.")
         return frame
 
+
+
+def _mechanical_exit_order(
+    symbol: str,
+    portfolio_snapshot: PortfolioSnapshot,
+    recommendation: PositionExitRecommendation,
+) -> ExecutionOrder:
+    symbol_key = symbol.strip().upper()
+    position = portfolio_snapshot.positions.get(symbol_key)
+    quantity = 0.0
+    if position is not None:
+        quantity = float(position.quantity) * float(recommendation.size_adjustment)
+        if recommendation.action == "EXIT":
+            quantity = float(position.quantity)
+    if quantity <= 0.0:
+        return ExecutionOrder(
+            action="HOLD",
+            quantity=0.0,
+            order_type="market",
+            limit_price=None,
+            sizing_rationale="Mechanical exit triggered but no sellable Alpaca position was available.",
+            timing_notes=recommendation.reason,
+            simulation_mode=False,
+        )
+    return ExecutionOrder(
+        action="SELL",
+        quantity=quantity,
+        order_type="market",
+        limit_price=None,
+        sizing_rationale=(
+            f"Paper mechanical {recommendation.trigger} {recommendation.action.lower()} "
+            f"uses size_adjustment={recommendation.size_adjustment:.1f}."
+        ),
+        timing_notes=recommendation.reason,
+        simulation_mode=False,
+    )
 
 def _require_enabled() -> None:
     load_dotenv(override=False)
