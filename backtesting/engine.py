@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
@@ -175,6 +175,13 @@ class BacktestEngine:
                     _utc_timestamp(next_date),
                     bar_date.date().isoformat(),
                 ) #updates account balance and positions based on simulated fill
+                if trade is not None and order.action == "BUY":
+                    self.pipeline.register_open_position_context(
+                        snapshot.symbol,
+                        next_date.date().isoformat(),
+                        float(trade.price),
+                        decision.analyst_signal,
+                    )
                 if order.action in {"BUY", "SELL"} and trade is None: #failure to fill the order, discard prediction from pipeline
                     self.pipeline.discard_prediction(
                         snapshot.symbol,
@@ -190,6 +197,16 @@ class BacktestEngine:
                 trade = None
                 fill_reason = fill.reason
                 event_error = final_state["error"]
+            snapshot_log_date = (
+                next_date.date().isoformat()
+                if fill.filled and trade is not None
+                else bar_date.date().isoformat()
+            )
+            _log_post_fill_portfolio_snapshot(
+                self.pipeline,
+                snapshot_log_date,
+                portfolio,
+            )
             portfolio.update_market_prices(
                 {snapshot.symbol: float(next_bar["close"])},
                 timestamp=_utc_timestamp(next_date),
@@ -313,10 +330,22 @@ class BacktestEngine:
             )
             if symbol.strip().upper() not in portfolio.positions:
                 self._open_entries.pop(symbol.strip().upper(), None)
+                self.pipeline.clear_open_position_context(symbol)
             return trade, fill.reason
         except ValueError as exc:
             return None, f"Fill rejected by portfolio: {exc}"
 
+
+def _log_post_fill_portfolio_snapshot(
+    pipeline: Any,
+    bar_date: str,
+    portfolio: Portfolio,
+) -> None:
+    orchestrator = getattr(pipeline, "orchestrator", None)
+    logger = getattr(orchestrator, "logger", None)
+    if logger is None:
+        return
+    logger.log_portfolio(bar_date, portfolio)
 
 def compute_backtest_metrics(portfolio: Portfolio) -> BacktestMetrics:
     returns = portfolio.get_returns_series(frequency="B")

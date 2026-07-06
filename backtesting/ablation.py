@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Mapping
@@ -59,6 +59,100 @@ class AnalystResponseCache:
             _write_json_mapping(self.cache_path, self._memory)
 
 
+class RiskDecisionResponseCache:
+    """Small prompt-response cache for Risk Manager LLM judgment calls."""
+
+    def __init__(self, cache_path: str | Path | None = None) -> None:
+        self.cache_path = Path(cache_path) if cache_path else None
+        self._memory: dict[str, str] = {}
+        if self.cache_path is not None and self.cache_path.exists():
+            self._memory.update(_load_json_mapping(self.cache_path))
+
+    def get(self, key: str) -> RiskDecision | None:
+        raw = self._memory.get(key)
+        if raw is None:
+            return None
+        return RiskDecision.model_validate_json(raw)
+
+    def set(self, key: str, decision: RiskDecision) -> None:
+        self._memory[key] = decision.model_dump_json()
+        if self.cache_path is not None:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_mapping(self.cache_path, self._memory)
+
+
+class CachedRiskManagerAgent:
+    """Cache wrapper around the Risk Manager LLM judgment layer."""
+
+    def __init__(self, delegate: Any, cache: RiskDecisionResponseCache | None = None) -> None:
+        self.delegate = delegate
+        self.cache = cache or RiskDecisionResponseCache()
+        self.last_latency_ms: float | None = None
+
+    def assess_trade(
+        self,
+        analyst_signal,
+        market_snapshot,
+        portfolio,
+        macro_regime,
+        target_position_pct,
+        symbol_sector,
+        sector_by_symbol,
+        atr_30d_average,
+        earnings_in_days=None,
+    ) -> RiskDecision:
+        if analyst_signal.signal != "BUY":
+            decision = self.delegate.assess_trade(
+                analyst_signal,
+                market_snapshot,
+                portfolio,
+                macro_regime,
+                target_position_pct,
+                symbol_sector,
+                sector_by_symbol,
+                atr_30d_average,
+                earnings_in_days,
+            )
+            self.last_latency_ms = getattr(self.delegate, "last_latency_ms", None)
+            return decision
+
+        portfolio_state = self.delegate._portfolio_state(
+            market_snapshot,
+            portfolio,
+            target_position_pct,
+            symbol_sector,
+            sector_by_symbol,
+            atr_30d_average,
+        )
+        hard_veto = self.delegate._check_hard_rules(
+            market_snapshot,
+            symbol_sector,
+            portfolio_state,
+            earnings_in_days,
+        )
+        if hard_veto is not None:
+            self.last_latency_ms = 0.0
+            return hard_veto
+
+        context = self.delegate.build_context(
+            analyst_signal,
+            market_snapshot,
+            macro_regime,
+            portfolio_state,
+            earnings_in_days,
+        )
+        key = hashlib.sha256(context.encode("utf-8")).hexdigest()
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.last_latency_ms = 0.0
+            return cached
+        decision = self.delegate.run(context)
+        if decision.approved and decision.veto_reason:
+            decision = decision.model_copy(update={"veto_reason": None})
+        self.cache.set(key, decision)
+        self.last_latency_ms = getattr(self.delegate, "last_latency_ms", None)
+        return decision
+
 class CachedAnalystAgent:
     """Cache wrapper around the real AnalystAgent interface."""
 
@@ -73,12 +167,14 @@ class CachedAnalystAgent:
         earnings_history: pd.DataFrame,
         fundamentals: Mapping[str, Any],
         macro_regime: MacroRegime,
+        open_position: Any | None = None,
     ) -> AnalystSignal:
         context = self.delegate.build_context(
             market_snapshot,
             earnings_history,
             fundamentals,
             macro_regime,
+            open_position,
         )
         key = hashlib.sha256(context.encode("utf-8")).hexdigest()
         cached = self.cache.get(key)
@@ -143,6 +239,7 @@ def build_ablation_pipeline(
     risk_manager: Any | None = None,
     execution_agent: Any | None = None,
     analyst_cache: AnalystResponseCache | None = None,
+    risk_cache: RiskDecisionResponseCache | None = None,
     orchestrator_config: OrchestratorConfig | None = None,
     logger: DecisionLogger | None = None,
 ) -> LangGraphTradingPipeline:
@@ -163,16 +260,30 @@ def build_ablation_pipeline(
 
     analyst = CachedAnalystAgent(analyst_agent, analyst_cache)
     macro = macro_watcher if config.use_macro_watcher else NullMacroWatcher()
-    risk = risk_manager if config.use_risk_manager else NullRiskManager()
+    raw_risk = risk_manager if config.use_risk_manager else NullRiskManager()
+    if config.use_risk_manager:
+        raw_risk = raw_risk or RiskManagerAgent()
+        risk = (
+            CachedRiskManagerAgent(raw_risk, risk_cache)
+            if risk_cache is not None and _supports_risk_judgment_cache(raw_risk)
+            else raw_risk
+        )
+    else:
+        risk = raw_risk
     orchestrator = Orchestrator(
         macro_watcher=macro or MacroWatcherAgent(),
         analyst=analyst,
-        risk_manager=risk or RiskManagerAgent(),
+        risk_manager=risk,
         execution_agent=execution_agent or ExecutionAgent(),
         logger=logger,
         config=base_config,
     )
     return LangGraphTradingPipeline(orchestrator)
+
+
+def _supports_risk_judgment_cache(candidate: Any) -> bool:
+    required = ("_portfolio_state", "_check_hard_rules", "build_context", "run")
+    return all(callable(getattr(candidate, name, None)) for name in required)
 
 
 class AblationRunner:

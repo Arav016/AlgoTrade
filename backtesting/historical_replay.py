@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -20,6 +20,7 @@ from backtesting import (
     AnalystResponseCache,
     BacktestConfig,
     BacktestEngine,
+    RiskDecisionResponseCache,
     build_ablation_pipeline,
 )
 from backtesting.run_paths import (
@@ -76,7 +77,7 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
     macro_watcher = MacroWatcherAgent(series_by_id=macro_series)
     _log_step(config, f"Loaded {len(macro_series)} macro series.")
     if config.include_fundamentals:
-        _log_step(config, "Loading fundamentals from cache/yfinance.")
+        _log_step(config, "Loading current yfinance fundamentals from cache/yfinance. Warning: these are not point-in-time historical fundamentals.")
     fundamentals = (
         get_fundamentals_cached(config.symbol, cache=cache)
         if config.include_fundamentals
@@ -90,6 +91,7 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
         analyst_agent=AnalystAgent(),
         macro_watcher=macro_watcher,
         analyst_cache=AnalystResponseCache(config.llm_cache),
+        risk_cache=RiskDecisionResponseCache(_risk_llm_cache_path(config.llm_cache)),
         orchestrator_config=OrchestratorConfig(),
         logger=logger,
     )
@@ -136,10 +138,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--commission", type=float, default=0.0, help="Commission charged per filled trade.")
     parser.add_argument("--minimum-history", type=int, default=50, help="Warm-up bars required before agents receive snapshots.")
     parser.add_argument("--target-position-pct", type=float, default=None, help="Optional target position size as a fraction of equity.")
-    parser.add_argument("--include-fundamentals", action="store_true", help="Fetch/cache yfinance fundamentals before replay.")
+    parser.add_argument("--include-fundamentals", action="store_true", help="Opt in to current yfinance fundamentals. Disabled by default to avoid lookahead bias in historical replay.")
     parser.add_argument("--cache-db", type=Path, default=default_market_cache_db(), help="SQLite market-data cache.")
     parser.add_argument("--decision-db", type=Path, default=None, help="SQLite decision log. Defaults to decision_log.db inside the run folder.")
-    parser.add_argument("--llm-cache", type=Path, default=default_llm_cache_path(), help="Analyst LLM response cache.")
+    parser.add_argument("--llm-cache", type=Path, default=default_llm_cache_path(), help="Analyst LLM response cache. Risk Manager cache is stored beside it.")
     parser.add_argument("--macro-lookback-days", type=int, default=800, help="Extra FRED macro history loaded before the replay start date.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Run artifact directory. Defaults to data/cache/runs/historical_replay/SYMBOL/DATE_RANGE/RUN_ID.")
     parser.add_argument("--run-id", default=None, help="Optional run id used as the final artifact folder name.")
@@ -213,6 +215,9 @@ class _ReplayConfig:
             progress_every=max(1, int(args.progress_every)),
         )
 
+
+def _risk_llm_cache_path(analyst_cache: Path) -> Path:
+    return Path(analyst_cache).with_name("risk_manager_llm_cache.json")
 
 def _prepare_replay_ohlcv(symbol: str, ohlcv: pd.DataFrame) -> pd.DataFrame:
     frame = ohlcv.copy()

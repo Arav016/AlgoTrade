@@ -5,9 +5,11 @@ from .ablation import (
     AblationRunner,
     AnalystResponseCache,
     CachedAnalystAgent,
+    CachedRiskManagerAgent,
     DEFAULT_ABLATIONS,
     NullMacroWatcher,
     NullRiskManager,
+    RiskDecisionResponseCache,
     build_ablation_pipeline,
 )
 from .engine import (
@@ -31,9 +33,11 @@ __all__ = [
     "BacktestMetrics",
     "BacktestResult",
     "CachedAnalystAgent",
+    "CachedRiskManagerAgent",
     "DEFAULT_ABLATIONS",
     "NullMacroWatcher",
     "NullRiskManager",
+    "RiskDecisionResponseCache",
     "build_ablation_pipeline",
     "compute_backtest_metrics",
     "simulate_order_fill",

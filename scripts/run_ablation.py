@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import sys
@@ -15,6 +15,7 @@ from backtesting import (
     AblationRunner,
     AnalystResponseCache,
     BacktestConfig,
+    RiskDecisionResponseCache,
     build_ablation_pipeline,
 )
 from backtesting.run_paths import (
@@ -69,6 +70,7 @@ def main() -> None:
     _log(args, f"Loaded {len(macro_series)} macro series.")
     analyst = AnalystAgent()
     analyst_cache = AnalystResponseCache(args.llm_cache)
+    risk_cache = RiskDecisionResponseCache(_risk_llm_cache_path(args.llm_cache))
 
     def factory(config):
         logger = DecisionLogger(_decision_db_for_config(args, config.name))
@@ -77,6 +79,7 @@ def main() -> None:
             analyst_agent=analyst,
             macro_watcher=macro_watcher,
             analyst_cache=analyst_cache,
+            risk_cache=risk_cache,
             orchestrator_config=OrchestratorConfig(),
             logger=logger,
         )
@@ -101,6 +104,10 @@ def main() -> None:
     print(f"Saved ablation results to {output}")
 
 
+
+
+def _risk_llm_cache_path(analyst_cache: Path) -> Path:
+    return Path(analyst_cache).with_name("risk_manager_llm_cache.json")
 
 
 def _macro_start(start: str, lookback_days: int) -> str:
