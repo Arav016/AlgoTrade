@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import pandas as pd
@@ -17,6 +18,18 @@ from data.yfinance_fetcher import fetch_earnings, get_fundamentals_cached
 from .base_agent import BaseAgent
 from .context import dumps_context
 from .prompts import ANALYST_SYSTEM_PROMPT
+
+
+@dataclass(frozen=True)
+class OpenPositionContext:
+    """The Analyst's prior call for a currently open position."""
+
+    entry_date: str
+    entry_price: float
+    original_thesis: str
+    original_catalyst: str
+    invalidation_condition: str
+    days_held: int
 
 
 class AnalystAgent(BaseAgent[AnalystSignal]):
@@ -42,6 +55,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         earnings_history: pd.DataFrame,
         fundamentals: Mapping[str, Any],
         macro_regime: MacroRegime,
+        open_position: OpenPositionContext | None = None,
     ) -> AnalystSignal:
         """Analyze already-assembled market, company, and macro inputs."""
         context = self.build_context(
@@ -49,6 +63,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
             earnings_history,
             fundamentals,
             macro_regime,
+            open_position,
         )
         signal = self.run(context)
         return self._apply_macro_confidence_gate(signal, macro_regime)
@@ -91,6 +106,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         earnings_history: pd.DataFrame | None = None,
         fundamentals: Mapping[str, Any] | None = None,
         cache: SQLiteCache | None = None,
+        open_position: OpenPositionContext | None = None,
     ) -> AnalystSignal:
         """Compute/fetch inputs for live analysis, not historical backtests.
 
@@ -107,6 +123,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
             earnings_history,
             fundamentals,
             macro_regime,
+            open_position,
         )
 
     def build_context(
@@ -115,6 +132,7 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         earnings_history: pd.DataFrame,
         fundamentals: Mapping[str, Any],
         macro_regime: MacroRegime,
+        open_position: OpenPositionContext | None = None,
     ) -> str:
         """Build a deterministic, JSON context for the model."""
         if not isinstance(earnings_history, pd.DataFrame):
@@ -125,7 +143,9 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
         payload = {
             "task": (
                 "Evaluate the instrument as of the market snapshot timestamp and "
-                "return an AnalystSignal."
+                "return an AnalystSignal. If open_position is not null, you "
+                "currently hold this position; test the original thesis, catalyst, "
+                "and invalidation condition before forming a fresh entry view."
             ),
             "market_snapshot": market_snapshot.model_dump(mode="json", exclude_none=True),
             "earnings_history": _earnings_records(
@@ -134,6 +154,9 @@ class AnalystAgent(BaseAgent[AnalystSignal]):
             ),
             "fundamentals": dict(fundamentals),
             "macro_regime": macro_regime.model_dump(mode="json", exclude_none=True),
+            "open_position": (
+                asdict(open_position) if open_position is not None else None
+            ),
         }
         return dumps_context(payload)
 

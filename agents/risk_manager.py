@@ -52,17 +52,20 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         atr_30d_average: float,
         earnings_in_days: int | None = None,
     ) -> RiskDecision:
-        """Return a risk recommendation for a proposed BUY target allocation.
+        """Return a risk recommendation for a proposed trade.
 
-        target_position_pct is the proposed final position weight after the
-        trade, expressed as a decimal fraction of portfolio equity. The returned
-        size_adjustment is only a recommendation for the Execution Agent.
+        BUY proposals are checked against hard portfolio limits before the LLM
+        judgment layer. SELL proposals are exits from existing long positions,
+        so they reduce exposure and bypass BUY-only risk-addition vetoes.
+        The returned size_adjustment is only a recommendation for Execution.
         """
-        if analyst_signal.signal != "BUY":
+        if analyst_signal.signal == "HOLD":
             return _veto(
-                f"Analyst signal is {analyst_signal.signal}; no BUY risk to approve.",
+                "Analyst signal is HOLD; no trade risk to approve.",
                 "No new long exposure is added.",
             )
+        if analyst_signal.signal == "SELL":
+            return _approve_or_veto_exit(analyst_signal, market_snapshot, portfolio)
 
         portfolio_state = self._portfolio_state(
             market_snapshot,
@@ -145,6 +148,18 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                     f"{', '.join(missing_sector_symbols)}."
                 ),
                 "Correlated exposure cannot be audited without sector metadata.",
+            )
+
+        current_position_pct = state["current_position_pct"]
+        target_pct = state["target_position_pct"]
+        if current_position_pct >= target_pct:
+            return _veto(
+                (
+                    f"Current {market_snapshot.symbol} position is already "
+                    f"{current_position_pct:.1%}, at or above the "
+                    f"{target_pct:.1%} target allocation."
+                ),
+                "No additional exposure should be added to an already target-sized position.",
             )
 
         position_pct = state["post_trade_position_pct"]
@@ -297,6 +312,89 @@ def _earnings_blackout_applies(
     if earnings_in_days is None:
         return False
     return 0 <= int(earnings_in_days) <= blackout_days
+
+
+def _approve_or_veto_exit(
+    analyst_signal: AnalystSignal,
+    market_snapshot: MarketSnapshot,
+    portfolio: Portfolio,
+) -> RiskDecision:
+    symbol_key = _normalize_key(market_snapshot.symbol)
+    position = portfolio.positions.get(symbol_key)
+    if position is None or position.quantity <= 0.0:
+        return _veto(
+            f"No open {symbol_key} long position exists to sell.",
+            "A SELL without an existing long position would imply unsupported short exposure.",
+        )
+    quality_warnings = _exit_quality_warnings(analyst_signal)
+    quality_note = ""
+    if quality_warnings:
+        quality_note = " Exit quality note: " + "; ".join(quality_warnings) + "."
+    return RiskDecision(
+        approved=True,
+        size_adjustment=1.0,
+        reasoning=(
+            f"Approved SELL for existing {symbol_key} long position because the trade "
+            "reduces portfolio exposure rather than adding new risk. BUY-only hard "
+            "vetoes such as concentration, drawdown, volatility, and earnings timing "
+            f"do not block exits.{quality_note}"
+        ),
+        stress_scenario=(
+            "The main exit risk is opportunity cost if the position rebounds after sale; "
+            "portfolio downside exposure is reduced immediately. "
+            "Review any exit-quality note before using this trade in prompt tuning."
+        ),
+        veto_reason=None,
+    )
+
+
+def _exit_quality_warnings(analyst_signal: AnalystSignal) -> list[str]:
+    combined_text = " ".join(
+        [
+            analyst_signal.thesis,
+            analyst_signal.catalyst,
+            analyst_signal.invalidation_condition,
+        ]
+    ).lower()
+    thesis_words = analyst_signal.thesis.split()
+    warnings: list[str] = []
+    if len(thesis_words) < 8:
+        warnings.append("exit thesis is unusually brief")
+    if analyst_signal.confidence < 0.60:
+        warnings.append(f"SELL confidence is low at {analyst_signal.confidence:.2f}")
+    grounding_terms = (
+        "invalidat",
+        "catalyst",
+        "thesis",
+        "earnings",
+        "eps",
+        "guidance",
+        "margin",
+        "revenue",
+        "miss",
+        "cut",
+        "failed",
+        "exhaust",
+        "contradict",
+        "deteriorat",
+        "downgrade",
+        "surprise",
+        "fundamental",
+        "regime",
+    )
+    if not any(term in combined_text for term in grounding_terms):
+        warnings.append("exit reasoning does not reference thesis invalidation, catalyst failure, or a fundamental trigger")
+    reactive_phrases = (
+        "feels risky",
+        "red day",
+        "price is down",
+        "down 2%",
+        "single down day",
+        "single red day",
+    )
+    if any(phrase in combined_text for phrase in reactive_phrases):
+        warnings.append("exit may be reactive to short-term price noise")
+    return warnings
 
 
 def _veto(reasoning: str, stress_scenario: str) -> RiskDecision:

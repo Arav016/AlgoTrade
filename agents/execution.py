@@ -20,6 +20,7 @@ class ExecutionConfig:
     high_atr_pct: float = 0.03
     max_order_volume_pct: float = 0.01
     cash_buffer_pct: float = 0.02
+    target_position_pct: float = 0.10
     limit_atr_fraction: float = 0.25
     market_slippage_bps: float = 5.0
     urgent_timeframe_days: int = 3
@@ -132,21 +133,32 @@ class ExecutionAgent:
         price_for_cash = limit_price if limit_price is not None else price
         if order_type == "market":
             price_for_cash = price_for_cash * (1.0 + slippage_bps / 10_000.0)
+        target_notional = equity * self.config.target_position_pct
+        target_notional *= float(risk_decision.size_adjustment) * macro_multiplier
+        current_position = portfolio.positions.get(market_snapshot.symbol.strip().upper())
+        current_notional = current_position.market_value() if current_position is not None else 0.0
+        remaining_target_notional = max(0.0, target_notional - current_notional)
+        target_cap_quantity = remaining_target_notional / price_for_cash
         cash_cap_quantity = portfolio.get_cash() * (1.0 - self.config.cash_buffer_pct)
         cash_cap_quantity = cash_cap_quantity / price_for_cash
         liquidity_cap_quantity = market_snapshot.volume * self.config.max_order_volume_pct
-        final_quantity = min(adjusted_quantity, cash_cap_quantity, liquidity_cap_quantity)
+        final_quantity = min(
+            adjusted_quantity,
+            target_cap_quantity,
+            cash_cap_quantity,
+            liquidity_cap_quantity,
+        )
         final_quantity = self._normalize_quantity(final_quantity)
 
         if final_quantity <= 0.0:
             return _hold_order(
-                "Computed BUY quantity is zero after cash, liquidity, and risk caps.",
+                "Computed BUY quantity is zero after target allocation, cash, liquidity, and risk caps.",
                 timing_notes,
             )
 
         cap_notes = []
         if final_quantity < adjusted_quantity:
-            cap_notes.append("cash or liquidity cap reduced the order")
+            cap_notes.append("target allocation, cash, or liquidity cap reduced the order")
         sizing_rationale = (
             f"{sizing_model} sizing selected: {model_note}. "
             f"Risk Manager multiplier={risk_decision.size_adjustment:.1f}; "
@@ -346,6 +358,7 @@ def _validate_config(config: ExecutionConfig) -> None:
     _positive_float(config.high_atr_pct, "high_atr_pct")
     _positive_float(config.max_order_volume_pct, "max_order_volume_pct")
     _non_negative_float(config.cash_buffer_pct, "cash_buffer_pct")
+    _positive_float(config.target_position_pct, "target_position_pct")
     _non_negative_float(config.limit_atr_fraction, "limit_atr_fraction")
     _non_negative_float(config.market_slippage_bps, "market_slippage_bps")
     _positive_float(config.risk_off_size_multiplier, "risk_off_size_multiplier")
@@ -356,6 +369,8 @@ def _validate_config(config: ExecutionConfig) -> None:
         raise ValueError("urgent_timeframe_days must be at least 1.")
     if config.cash_buffer_pct >= 1.0:
         raise ValueError("cash_buffer_pct must be less than 1.0.")
+    if config.target_position_pct > 1.0:
+        raise ValueError("target_position_pct must be <= 1.0.")
 
 
 def _positive_float(value: object, field_name: str) -> float:

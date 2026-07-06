@@ -5,13 +5,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Literal
 
 from agent_schema import AnalystSignal, ExecutionOrder, MacroRegime, MarketSnapshot, RiskDecision
 from decision_logging import DecisionLogger
 from portfolio.tracker import Portfolio
 
-from .analyst import AnalystAgent
+from .analyst import AnalystAgent, OpenPositionContext
 from .execution import ExecutionAgent
 from .macro_watcher import MacroWatcherAgent
 from .risk_manager import RiskManagerAgent
@@ -87,6 +88,7 @@ class Orchestrator:
         }
         self._completed_outcomes_since_update = 0
         self._last_accuracy_snapshot: dict[str, float] = {}
+        self._open_position_contexts: dict[str, OpenPositionContext] = {}
 
     def run_bar(
         self,
@@ -109,17 +111,20 @@ class Orchestrator:
             if target_position_pct is None
             else float(target_position_pct)
         )
+        macro_started = perf_counter()
         macro_regime = self.macro_watcher.evaluate_series(
             macro_series,
             as_of_date=bar_date,
         )
-        self._log_agent(bar_date, symbol, "macro_watcher", macro_regime, None)
+        macro_latency_ms = (perf_counter() - macro_started) * 1000.0
+        self._log_agent(bar_date, symbol, "macro_watcher", macro_regime, macro_latency_ms)
 
         analyst_signal = self.analyst.analyze(
             market_snapshot,
             earnings_history,
             fundamentals,
             macro_regime,
+            self.open_position_context(symbol, bar_date, portfolio),
         )
         self._log_agent(
             bar_date,
@@ -214,6 +219,61 @@ class Orchestrator:
         if self.logger is not None:
             self.logger.log_portfolio(bar_date, portfolio)
         return decision
+
+    def register_open_position_context(
+        self,
+        symbol: str,
+        entry_date: str | date | datetime,
+        entry_price: float,
+        analyst_signal: AnalystSignal,
+    ) -> OpenPositionContext:
+        """Remember the Analyst thesis that created a filled long position."""
+        context = OpenPositionContext(
+            entry_date=_date_key(entry_date),
+            entry_price=float(entry_price),
+            original_thesis=analyst_signal.thesis,
+            original_catalyst=analyst_signal.catalyst,
+            invalidation_condition=analyst_signal.invalidation_condition,
+            days_held=0,
+        )
+        self._open_position_contexts[_normalize_symbol(symbol)] = context
+        return context
+
+    def clear_open_position_context(self, symbol: str) -> None:
+        """Forget position-specific thesis memory after the position is closed."""
+        self._open_position_contexts.pop(_normalize_symbol(symbol), None)
+
+    def open_position_context(
+        self,
+        symbol: str,
+        bar_date: str | date | datetime,
+        portfolio: Any,
+    ) -> OpenPositionContext | None:
+        """Return current open-position context without exposing full portfolio state."""
+        symbol_key = _normalize_symbol(symbol)
+        position = getattr(portfolio, "positions", {}).get(symbol_key)
+        if position is None or getattr(position, "quantity", 0.0) <= 0.0:
+            self.clear_open_position_context(symbol_key)
+            return None
+
+        stored = self._open_position_contexts.get(symbol_key)
+        if stored is None:
+            return OpenPositionContext(
+                entry_date=_date_key(bar_date),
+                entry_price=float(getattr(position, "avg_cost", 0.0)),
+                original_thesis="Original entry thesis unavailable for this open position.",
+                original_catalyst="Original entry catalyst unavailable for this open position.",
+                invalidation_condition="Original invalidation condition unavailable; reassess conservatively.",
+                days_held=0,
+            )
+        return OpenPositionContext(
+            entry_date=stored.entry_date,
+            entry_price=stored.entry_price,
+            original_thesis=stored.original_thesis,
+            original_catalyst=stored.original_catalyst,
+            invalidation_condition=stored.invalidation_condition,
+            days_held=max(0, _days_between(stored.entry_date, bar_date)),
+        )
 
     def record_trade_outcome(
         self,
@@ -551,6 +611,11 @@ def _parse_simple_yaml(raw: str) -> dict[str, Any]:
             parent[key] = _parse_scalar(value)
     return root
 
+
+def _days_between(start: str | date | datetime, end: str | date | datetime) -> int:
+    start_date = date.fromisoformat(_date_key(start))
+    end_date = date.fromisoformat(_date_key(end))
+    return (end_date - start_date).days
 
 def _parse_scalar(value: str) -> Any:
     lowered = value.lower()

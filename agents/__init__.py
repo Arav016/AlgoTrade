@@ -1,6 +1,6 @@
 """LLM agents for AlgoTrade."""
 
-from .analyst import AnalystAgent
+from .analyst import AnalystAgent, OpenPositionContext
 from .base_agent import AgentExecutionError, BaseAgent
 from .execution import ExecutionAgent, ExecutionConfig
 from .langgraph_pipeline import LangGraphTradingPipeline, PortfolioSnapshot, PositionSnapshot, TradingState, build_trading_graph, graph_metadata, route_after_risk
@@ -17,6 +17,7 @@ __all__ = [
     "LangGraphTradingPipeline",
     "MacroWatcherAgent",
     "MacroWatcherError",
+    "OpenPositionContext",
     "Orchestrator",
     "PortfolioSnapshot",
     "PositionSnapshot",

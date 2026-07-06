@@ -4,6 +4,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from time import perf_counter
 from typing import Any, Literal, NotRequired, TypedDict
 
 import pandas as pd
@@ -150,6 +151,25 @@ class LangGraphTradingPipeline:
         result = self.graph.invoke(_normalize_state(state))
         return dict(result)
 
+    def register_open_position_context(
+        self,
+        symbol: str,
+        entry_date: str | date | datetime,
+        entry_price: float,
+        analyst_signal: AnalystSignal,
+    ) -> Any:
+        """Remember the entry thesis after a BUY is actually filled."""
+        return self.orchestrator.register_open_position_context(
+            symbol,
+            entry_date,
+            entry_price,
+            analyst_signal,
+        )
+
+    def clear_open_position_context(self, symbol: str) -> None:
+        """Clear entry-thesis memory when a position fully closes."""
+        self.orchestrator.clear_open_position_context(symbol)
+
     def record_trade_outcome(
         self,
         symbol: str,
@@ -189,6 +209,7 @@ class LangGraphTradingPipeline:
         if _has_error(state):
             return _mark_skipped(state, "macro")
         try:
+            started = perf_counter()
             macro_regime = state.get("macro_regime")
             if macro_regime is None:
                 get_regime = getattr(self.orchestrator.macro_watcher, "get_regime", None)
@@ -203,6 +224,7 @@ class LangGraphTradingPipeline:
                     raise ValueError(
                         "macro_node requires macro_regime, macro_watcher.get_regime(), or macro_series."
                     )
+            latency_ms = (perf_counter() - started) * 1000.0
             updated = _without_heavy_inputs(state)
             updated["macro_regime"] = macro_regime
             self.orchestrator._log_agent(
@@ -210,7 +232,7 @@ class LangGraphTradingPipeline:
                 state["symbol"],
                 "macro_watcher",
                 macro_regime,
-                None,
+                latency_ms,
             )
             return updated
         except Exception as exc:  # noqa: BLE001 - graph state must capture all node failures.
@@ -223,11 +245,17 @@ class LangGraphTradingPipeline:
             macro_regime = state.get("macro_regime")
             if macro_regime is None:
                 raise ValueError("macro_regime is required before analyst_node.")
+            portfolio = _portfolio_view(state)
             analyst_signal = self.orchestrator.analyst.analyze(
                 state["market_snapshot"],
                 _earnings_input(state),
                 state["fundamentals"],
                 macro_regime,
+                self.orchestrator.open_position_context(
+                    state["symbol"],
+                    state["bar_date"],
+                    portfolio,
+                ),
             )
             updated = _without_heavy_inputs(state)
             updated["analyst_signal"] = analyst_signal
@@ -371,32 +399,11 @@ class LangGraphTradingPipeline:
         if decision is not None:
             if self.orchestrator.logger is None:
                 if not self._warned_no_logger:
-                    log.warning("No logger configured - decision and portfolio snapshot not persisted.")
+                    log.warning("No logger configured - decision not persisted.")
                     self._warned_no_logger = True
                 return _without_heavy_inputs(state)
 
             self.orchestrator._log_decision(state["bar_date"], state["symbol"], decision)
-            portfolio = state.get("portfolio")
-            if portfolio is not None:
-                self.orchestrator.logger.log_portfolio(state["bar_date"], portfolio)
-            elif "portfolio_snapshot" in state:
-                snapshot = state["portfolio_snapshot"]
-                self.orchestrator.logger.log_portfolio_snapshot(
-                    bar_date=state["bar_date"],
-                    cash=snapshot.cash,
-                    total_value=snapshot.total_equity,
-                    drawdown_pct=snapshot.drawdown_pct,
-                    positions={
-                        symbol: {
-                            "quantity": position.quantity,
-                            "avg_cost": position.avg_cost,
-                            "last_price": position.last_price,
-                            "market_value": position.market_value(),
-                            "unrealized_pnl": position.unrealized_pnl(),
-                        }
-                        for symbol, position in snapshot.positions.items()
-                    },
-                )
         return _without_heavy_inputs(state)
 
 
