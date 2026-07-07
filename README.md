@@ -192,6 +192,73 @@ in order. It computes weighted consensus from `strategy.yaml`, applies hard
 Risk/Execution gates, logs the full reasoning chain when a logger is supplied,
 and updates agent weights through `record_outcome()` on the configured cadence.
 
+
+## Backtest Methodology
+
+The backtest uses next-bar execution to avoid lookahead bias: decisions are made
+from bar `T`, while simulated fills occur at bar `T+1` open with configured
+slippage and commission. Indicators are computed only from current and prior
+bars.
+
+Position sizing and mechanical exits intentionally use separate ATR distances.
+The Execution Agent sizes entries with a `1.5 * ATR` stop-distance assumption,
+while the deterministic Position Manager exits full stop-losses at `2.0 * ATR`.
+That means the realized mechanical stop is `2.0 / 1.5 = 1.33x` the sizing risk
+assumption, so the stop is about 33% looser than the sizing model. This is a
+conservative anti-whipsaw choice; align both values if you want position sizing
+and stop execution to use the exact same risk distance.
+
+## Running The Project
+
+Historical replay can be run for one ticker with a single simulated portfolio:
+
+```powershell
+python backtesting\historical_replay.py --symbol AAPL --start 2022-01-01 --end 2022-12-31 --cash 100000 --sector Technology --progress-every 5
+```
+
+Historical replay also supports multiple tickers sharing the same cash balance and portfolio risk state:
+
+```powershell
+python backtesting\historical_replay.py --symbol MSFT,TSLA --start 2022-01-01 --end 2022-12-31 --cash 100000 --sector Technology --progress-every 5
+```
+
+Equivalent repeated-flag syntax is also supported:
+
+```powershell
+python backtesting\historical_replay.py --symbol MSFT --symbol TSLA --start 2022-01-01 --end 2022-12-31 --cash 100000 --sector Technology --progress-every 5
+```
+
+Use `--include-fundamentals` only when you intentionally want current yfinance fundamentals included. For strict historical replay, leave it off because yfinance fundamentals are not guaranteed to be point-in-time historical data.
+
+Run fast unit tests with:
+
+```powershell
+pytest tests\unit -q
+```
+
+Run a single unit test file with:
+
+```powershell
+pytest tests\unit\test_backtest_engine_unit.py -q
+```
+
+Live integration tests are gated so they do not spend API calls by accident. Enable only the tests you intend to run in `.env`, then call pytest manually:
+
+```powershell
+pytest tests\integration\test_data_sources_live.py -v
+pytest tests\integration\test_analyst_live.py -v
+pytest tests\integration\test_pipeline_e2e.py -v
+```
+
+The usual gates are:
+
+```bash
+RUN_LIVE_DATA_TESTS=1
+RUN_LIVE_LLM_TESTS=1
+FRED_API_KEY=your_fred_key
+```
+
+Unit tests should not call yfinance, FRED, or an LLM. Integration tests may call external services and can take longer.
 ## Decision Logging
 
 Record agent outputs, orchestrator decisions, and portfolio snapshots to SQLite:
