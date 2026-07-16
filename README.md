@@ -208,6 +208,19 @@ assumption, so the stop is about 33% looser than the sizing model. This is a
 conservative anti-whipsaw choice; align both values if you want position sizing
 and stop execution to use the exact same risk distance.
 
+The default target allocation is `10%` of portfolio equity, while the Risk
+Manager single-position hard limit is `15%`. This is intentional: the `10%`
+target is the normal sizing level, and the `15%` limit is an outer guardrail for
+drift, price appreciation, or abnormal sizing rather than a threshold expected to
+bind on ordinary entries. Lower the hard limit or raise target sizing only if you
+want the concentration veto to be part of normal trade selection.
+
+Historical runs that opt into current yfinance fundamentals should treat those
+fields cautiously because they are not point-in-time. The historical engine strips
+fundamentals-derived `next_earnings_date` and `earnings_in_days` before building
+Analyst or Risk Manager state. Earnings blackout timing must come from explicit
+point-in-time earnings records, not current yfinance fundamentals.
+
 ## Running The Project
 
 Historical replay can be run for one ticker with a single simulated portfolio:

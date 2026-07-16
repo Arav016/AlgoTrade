@@ -3,10 +3,9 @@ consensus:
   sell_threshold: -0.35
   default_target_position_pct: 0.10
   weights:
-    analyst: 0.25
-    risk_manager: 0.25
-    macro_watcher: 0.25
-    execution: 0.25
+    analyst: 0.34
+    risk_manager: 0.33
+    macro_watcher: 0.33
 adaptive_weights:
   update_window: 20
   learning_rate: 0.20
