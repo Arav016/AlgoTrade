@@ -52,19 +52,28 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
 
     cache = SQLiteCache(config.cache_db)
     _log_step(config, "Loading OHLCV data from cache/yfinance.")
-    ohlcv = get_ohlcv_cached(
-        config.symbol,
-        config.start,
-        config.end,
-        cache=cache,
-    )
-    if ohlcv.empty:
-        raise RuntimeError(f"{config.symbol}: no OHLCV data available for replay.")
-
-    ohlcv = _prepare_replay_ohlcv(config.symbol, ohlcv)
-    quality = _data_quality_summary(ohlcv)
-    _assert_no_future_rows(ohlcv)
-    _log_step(config, f"Loaded {quality['rows']} OHLCV bars: {quality['first_bar']} to {quality['last_bar']}.")
+    ohlcv_by_symbol: dict[str, pd.DataFrame] = {}
+    quality_by_symbol: dict[str, dict[str, Any]] = {}
+    for symbol in config.symbols:
+        raw_ohlcv = get_ohlcv_cached(
+            symbol,
+            config.start,
+            config.end,
+            cache=cache,
+        )
+        if raw_ohlcv.empty:
+            raise RuntimeError(f"{symbol}: no OHLCV data available for replay.")
+        prepared = _prepare_replay_ohlcv(symbol, raw_ohlcv)
+        _assert_no_future_rows(prepared)
+        ohlcv_by_symbol[symbol] = prepared
+        quality_by_symbol[symbol] = _data_quality_summary(prepared)
+        quality = quality_by_symbol[symbol]
+        _log_step(
+            config,
+            f"Loaded {symbol}: {quality['rows']} OHLCV bars "
+            f"from {quality['first_bar']} to {quality['last_bar']}.",
+        )
+    quality = _combined_quality_summary(quality_by_symbol)
 
     macro_start = _macro_start(config.start, config.macro_lookback_days)
     _log_step(config, f"Loading FRED macro series from {macro_start} to {config.end} for macro lookback.")
@@ -78,10 +87,13 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
     _log_step(config, f"Loaded {len(macro_series)} macro series.")
     if config.include_fundamentals:
         _log_step(config, "Loading current yfinance fundamentals from cache/yfinance. Warning: these are not point-in-time historical fundamentals.")
-    fundamentals = (
-        get_fundamentals_cached(config.symbol, cache=cache)
+    fundamentals_by_symbol = (
+        {
+            symbol: get_fundamentals_cached(symbol, cache=cache)
+            for symbol in config.symbols
+        }
         if config.include_fundamentals
-        else {}
+        else {symbol: {} for symbol in config.symbols}
     )
 
     logger = DecisionLogger(config.decision_db)
@@ -106,14 +118,25 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
         ),
     )
     _log_step(config, "Running bar-by-bar replay through agents, consensus, risk, execution, and portfolio accounting.")
-    result = engine.run(
-        config.symbol,
-        ohlcv,
-        fundamentals=fundamentals,
-        symbol_sector=config.sector,
-        sector_by_symbol={config.symbol: config.sector},
-        progress_callback=None if config.quiet else _progress_printer(config.progress_every),
-    )
+    progress = None if config.quiet else _progress_printer(config.progress_every)
+    sector_by_symbol = dict(config.sector_map)
+    if len(config.symbols) == 1:
+        only_symbol = config.symbols[0]
+        result = engine.run(
+            only_symbol,
+            ohlcv_by_symbol[only_symbol],
+            fundamentals=fundamentals_by_symbol.get(only_symbol, {}),
+            symbol_sector=sector_by_symbol[only_symbol],
+            sector_by_symbol=sector_by_symbol,
+            progress_callback=progress,
+        )
+    else:
+        result = engine.run_many(
+            ohlcv_by_symbol,
+            fundamentals_by_symbol=fundamentals_by_symbol,
+            sector_by_symbol=sector_by_symbol,
+            progress_callback=progress,
+        )
 
     _log_step(config, "Writing metrics, decisions, trades, returns, and report artifacts.")
     artifacts = _write_artifacts(config, result, quality)
@@ -129,10 +152,12 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Replay historical OHLCV bars through the full AlphaSwarm agent pipeline.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--symbol", default="AAPL", help="Ticker to replay.")
+    parser.add_argument("--symbol", action="append", default=None, help="Ticker(s) to replay. Use comma-separated values or repeat --symbol for multiple tickers.")
     parser.add_argument("--start", required=True, help="Inclusive start date, YYYY-MM-DD.")
     parser.add_argument("--end", required=True, help="Exclusive end date, YYYY-MM-DD.")
-    parser.add_argument("--sector", default="Technology", help="Sector label for risk checks.")
+    parser.add_argument("--sector", default="Technology", help="Default sector label for risk checks when a symbol is not in --sector-map.")
+    parser.add_argument("--sector-map", action="append", default=[], help="Sector mapping as SYMBOL:Sector or SYMBOL=Sector. Repeat or comma-separate for multiple symbols.")
+    parser.add_argument("--sector-map-file", type=Path, default=None, help="Optional JSON file mapping symbols to sectors.")
     parser.add_argument("--cash", type=float, default=100_000.0, help="Starting simulated cash.")
     parser.add_argument("--slippage-bps", type=float, default=5.0, help="Market-order slippage in basis points.")
     parser.add_argument("--commission", type=float, default=0.0, help="Commission charged per filled trade.")
@@ -154,9 +179,11 @@ def _build_parser() -> argparse.ArgumentParser:
 @dataclass(frozen=True)
 class _ReplayConfig:
     symbol: str
+    symbols: tuple[str, ...]
     start: str
     end: str
     sector: str
+    sector_map: dict[str, str]
     cash: float
     slippage_bps: float
     commission: float
@@ -174,9 +201,10 @@ class _ReplayConfig:
     progress_every: int
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> _ReplayConfig:
-        symbol = str(args.symbol).strip().upper()
-        if not symbol:
-            raise ValueError("--symbol cannot be empty.")
+        symbols = _parse_symbols(args.symbol or ["AAPL"])
+        symbol = ",".join(symbols)
+        sector = str(args.sector).strip() or "UNKNOWN"
+        sector_map = _build_sector_map(symbols, sector, args.sector_map, args.sector_map_file)
         if args.cash <= 0:
             raise ValueError("--cash must be positive.")
         if args.slippage_bps < 0:
@@ -195,9 +223,11 @@ class _ReplayConfig:
         decision_db = args.decision_db or output_dir / "decision_log.db"
         return cls(
             symbol=symbol,
+            symbols=symbols,
             start=args.start,
             end=args.end,
-            sector=str(args.sector).strip() or "UNKNOWN",
+            sector=sector,
+            sector_map=sector_map,
             cash=float(args.cash),
             slippage_bps=float(args.slippage_bps),
             commission=float(args.commission),
@@ -215,6 +245,79 @@ class _ReplayConfig:
             progress_every=max(1, int(args.progress_every)),
         )
 
+
+def _parse_symbols(raw_values: list[str]) -> tuple[str, ...]:
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for raw_value in raw_values:
+        for part in str(raw_value).split(","):
+            symbol = part.strip().upper()
+            if not symbol:
+                continue
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            symbols.append(symbol)
+    if not symbols:
+        raise ValueError("At least one --symbol is required.")
+    return tuple(symbols)
+
+def _build_sector_map(
+    symbols: tuple[str, ...],
+    default_sector: str,
+    raw_values: list[str],
+    sector_map_file: Path | None,
+) -> dict[str, str]:
+    sector_map = {symbol: default_sector for symbol in symbols}
+    loaded = _load_sector_map_file(sector_map_file)
+    inline = _parse_sector_map_values(raw_values)
+    for source in (loaded, inline):
+        for symbol, sector in source.items():
+            if symbol not in sector_map:
+                raise ValueError(f"Sector map contains unknown symbol {symbol!r}.")
+            sector_map[symbol] = sector
+    return sector_map
+
+
+def _load_sector_map_file(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("--sector-map-file must contain a JSON object.")
+    return {
+        _normalize_sector_symbol(symbol): _normalize_sector_name(sector)
+        for symbol, sector in loaded.items()
+    }
+
+
+def _parse_sector_map_values(raw_values: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw_value in raw_values or []:
+        for item in str(raw_value).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            separator = ":" if ":" in item else "=" if "=" in item else None
+            if separator is None:
+                raise ValueError("Sector mappings must use SYMBOL:Sector or SYMBOL=Sector format.")
+            symbol, sector = item.split(separator, 1)
+            parsed[_normalize_sector_symbol(symbol)] = _normalize_sector_name(sector)
+    return parsed
+
+
+def _normalize_sector_symbol(symbol: object) -> str:
+    normalized = str(symbol).strip().upper()
+    if not normalized:
+        raise ValueError("Sector map symbols cannot be empty.")
+    return normalized
+
+
+def _normalize_sector_name(sector: object) -> str:
+    normalized = str(sector).strip()
+    if not normalized:
+        raise ValueError("Sector names cannot be empty.")
+    return normalized
 
 def _risk_llm_cache_path(analyst_cache: Path) -> Path:
     return Path(analyst_cache).with_name("risk_manager_llm_cache.json")
@@ -252,6 +355,34 @@ def _data_quality_summary(ohlcv: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+
+def _combined_quality_summary(quality_by_symbol: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if not quality_by_symbol:
+        return {
+            "rows": 0,
+            "first_bar": None,
+            "last_bar": None,
+            "missing_values": {},
+            "business_day_gaps": [],
+            "by_symbol": {},
+        }
+    first_bars = [value["first_bar"] for value in quality_by_symbol.values()]
+    last_bars = [value["last_bar"] for value in quality_by_symbol.values()]
+    return {
+        "rows": sum(int(value["rows"]) for value in quality_by_symbol.values()),
+        "first_bar": min(first_bars),
+        "last_bar": max(last_bars),
+        "missing_values": {
+            symbol: value["missing_values"]
+            for symbol, value in quality_by_symbol.items()
+        },
+        "business_day_gaps": [
+            [symbol, gap]
+            for symbol, value in quality_by_symbol.items()
+            for gap in value["business_day_gaps"]
+        ],
+        "by_symbol": quality_by_symbol,
+    }
 
 def _macro_start(start: str, lookback_days: int) -> str:
     return (date.fromisoformat(start) - timedelta(days=max(0, int(lookback_days)))).isoformat()
@@ -398,12 +529,13 @@ def _report_markdown(
 
 ## Run
 
-- Symbol: {config.symbol}
+- Symbol(s): {config.symbol}
 - Period: {config.start} to {config.end} using Yahoo's exclusive end-date convention
 - Macro lookback: {config.macro_lookback_days} calendar days before replay start
 - Starting cash: ${config.cash:,.2f}
 - Slippage: {config.slippage_bps:.2f} bps
 - Commission per trade: ${config.commission:,.2f}
+- Sector map: {config.sector_map}
 
 ## Data Quality
 
@@ -427,8 +559,8 @@ def _report_markdown(
 {chart_line}
 ## Replay Guarantees
 
-- Agents receive one warmed MarketSnapshot per bar.
-- Fill simulation uses the next bar's open plus configured slippage.
+- Agents receive one warmed MarketSnapshot per ticker/bar.
+- Fill simulation uses each ticker's next bar open plus configured slippage.
 - Indicators are computed from historical rolling/EMA calculations and the engine iterates chronologically.
 - Decisions, agent outputs, and portfolio snapshots are also persisted to SQLite.
 """
@@ -460,7 +592,8 @@ def _progress_printer(progress_every: int):
             if index == 1 or index % every == 0 or index == total:
                 print(
                     f"[{datetime.now().strftime('%H:%M:%S')}] Bar {index}/{total} "
-                    f"{event.get('bar_date')}: close={float(event.get('close', 0.0)):.2f}, "
+                    f"{event.get('symbol', '')} {event.get('bar_date')}: "
+                    f"close={float(event.get('close', 0.0)):.2f}, "
                     f"equity={float(event.get('equity', 0.0)):.2f}, "
                     f"positions={event.get('positions', 0)}",
                     flush=True,
@@ -477,7 +610,8 @@ def _progress_printer(progress_every: int):
                 fill_text = "filled" if filled else "not filled"
                 print(
                     f"[{datetime.now().strftime('%H:%M:%S')}] Decision {index}/{total} "
-                    f"{event.get('bar_date')}: final={action}, order={event.get('order_action')}, "
+                    f"{event.get('symbol', '')} {event.get('bar_date')}: "
+                    f"final={action}, order={event.get('order_action')}, "
                     f"{fill_text}, score={float(event.get('weighted_score', 0.0)):.3f}, "
                     f"equity={float(event.get('equity', 0.0)):.2f}",
                     flush=True,
@@ -507,7 +641,7 @@ def _summary_text(result: dict[str, Any]) -> str:
     report_path = Path(artifacts["report_md"])
     return (
         "Historical replay complete\n"
-        f"  Symbol: {metrics['symbol']}\n"
+        f"  Symbol(s): {metrics['symbol']}\n"
         f"  Total return: {metrics['total_return']:.2%}\n"
         f"  Sharpe: {metrics['sharpe']:.2f}\n"
         f"  Max drawdown: {metrics['max_drawdown']:.2%}\n"
@@ -519,12 +653,3 @@ def _summary_text(result: dict[str, Any]) -> str:
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-
-
-

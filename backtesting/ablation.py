@@ -312,51 +312,105 @@ class AblationRunner:
         results: dict[str, BacktestResult] = {}
         rows: list[dict[str, Any]] = []
         for config in self.configs:
-            if progress_callback is not None:
-                progress_callback(config, {"event": "ablation_config_started", "strategy": config.name})
-            engine = BacktestEngine(
-                self.pipeline_factory(config),
-                config=self.backtest_config,
-            )
-            result = engine.run(
-                symbol,
-                ohlcv,
-                fundamentals=fundamentals,
-                earnings_records=earnings_records,
-                symbol_sector=symbol_sector,
-                sector_by_symbol=sector_by_symbol,
-                progress_callback=(
-                    (lambda event, config=config: progress_callback(config, event))
-                    if progress_callback is not None
-                    else None
+            result = self._run_config(
+                config,
+                progress_callback,
+                lambda engine, callback: engine.run(
+                    symbol,
+                    ohlcv,
+                    fundamentals=fundamentals,
+                    earnings_records=earnings_records,
+                    symbol_sector=symbol_sector,
+                    sector_by_symbol=sector_by_symbol,
+                    progress_callback=callback,
                 ),
             )
-            if progress_callback is not None:
-                progress_callback(
-                    config,
-                    {
-                        "event": "ablation_config_finished",
-                        "strategy": config.name,
-                        "trades": result.metrics.total_trades,
-                        "sharpe": result.metrics.sharpe,
-                        "max_drawdown": result.metrics.max_drawdown,
-                        "ending_equity": result.metrics.ending_equity,
-                    },
-                )
             results[config.name] = result
-            rows.append(
-                {
-                    "strategy": config.name,
-                    "sharpe": result.metrics.sharpe,
-                    "sortino": result.metrics.sortino,
-                    "max_drawdown": -result.metrics.max_drawdown,
-                    "annual_return": result.metrics.annual_return,
-                    "win_rate": result.metrics.win_rate,
-                    "trades": result.metrics.total_trades,
-                    "ending_equity": result.metrics.ending_equity,
-                }
-            )
+            rows.append(_result_row(config, result))
         return pd.DataFrame(rows), results
+
+    def run_many(
+        self,
+        ohlcv_by_symbol: Mapping[str, pd.DataFrame],
+        fundamentals_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        earnings_records_by_symbol: Mapping[str, list[Mapping[str, Any]]] | None = None,
+        sector_by_symbol: Mapping[str, str] | None = None,
+        progress_callback: Callable[[AblationConfig, Mapping[str, Any]], None] | None = None,
+    ) -> tuple[pd.DataFrame, dict[str, BacktestResult]]:
+        """Run each ablation config across several symbols with one shared portfolio."""
+        if not ohlcv_by_symbol:
+            raise ValueError("ohlcv_by_symbol must contain at least one symbol.")
+
+        normalized_ohlcv = {
+            str(symbol).strip().upper(): frame
+            for symbol, frame in ohlcv_by_symbol.items()
+        }
+        sector_lookup = {
+            str(symbol).strip().upper(): str(sector).strip()
+            for symbol, sector in (sector_by_symbol or {}).items()
+        }
+        results: dict[str, BacktestResult] = {}
+        rows: list[dict[str, Any]] = []
+        for config in self.configs:
+            result = self._run_config(
+                config,
+                progress_callback,
+                lambda engine, callback: engine.run_many(
+                    normalized_ohlcv,
+                    fundamentals_by_symbol=fundamentals_by_symbol,
+                    earnings_records_by_symbol=earnings_records_by_symbol,
+                    sector_by_symbol=sector_lookup,
+                    progress_callback=callback,
+                ),
+            )
+            results[config.name] = result
+            rows.append(_result_row(config, result))
+        return pd.DataFrame(rows), results
+
+    def _run_config(
+        self,
+        config: AblationConfig,
+        progress_callback: Callable[[AblationConfig, Mapping[str, Any]], None] | None,
+        runner: Callable[[BacktestEngine, Callable[[Mapping[str, Any]], None] | None], BacktestResult],
+    ) -> BacktestResult:
+        if progress_callback is not None:
+            progress_callback(config, {"event": "ablation_config_started", "strategy": config.name})
+        engine = BacktestEngine(
+            self.pipeline_factory(config),
+            config=self.backtest_config,
+        )
+        result = runner(
+            engine,
+            (lambda event, config=config: progress_callback(config, event))
+            if progress_callback is not None
+            else None,
+        )
+        if progress_callback is not None:
+            progress_callback(
+                config,
+                {
+                    "event": "ablation_config_finished",
+                    "strategy": config.name,
+                    "trades": result.metrics.total_trades,
+                    "sharpe": result.metrics.sharpe,
+                    "max_drawdown": result.metrics.max_drawdown,
+                    "ending_equity": result.metrics.ending_equity,
+                },
+            )
+        return result
+
+
+def _result_row(config: AblationConfig, result: BacktestResult) -> dict[str, Any]:
+    return {
+        "strategy": config.name,
+        "sharpe": result.metrics.sharpe,
+        "sortino": result.metrics.sortino,
+        "max_drawdown": -result.metrics.max_drawdown,
+        "annual_return": result.metrics.annual_return,
+        "win_rate": result.metrics.win_rate,
+        "trades": result.metrics.total_trades,
+        "ending_equity": result.metrics.ending_equity,
+    }
 
 
 def _neutral_macro_regime(as_of_date: Any) -> MacroRegime:
