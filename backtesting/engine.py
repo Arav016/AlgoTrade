@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -27,6 +27,7 @@ class BacktestConfig:
     minimum_history: int = 50
     target_position_pct: float | None = None
     position_exit_config: PositionExitConfig = field(default_factory=PositionExitConfig)
+    agent_weight_log_interval: int | None = None
 
 
 @dataclass(frozen=True)
@@ -56,8 +57,9 @@ class BacktestEvent:
     fill_price: float | None
     fill_reason: str
     weighted_score: float
+    earnings_in_days: int | None = None
     error: str | None = None
-
+    symbol: str = ""
 
 @dataclass(frozen=True)
 class BacktestResult:
@@ -103,6 +105,9 @@ class BacktestEngine:
             clean_ohlcv,
             minimum_history=self.config.minimum_history,
         )
+        atr_average_by_date = _rolling_atr_average_by_date(snapshots)
+        all_earnings_records = list(earnings_records or [])
+        historical_fundamentals = _historical_fundamentals(fundamentals or {})
         snapshot_by_date = {pd.Timestamp(s.timestamp).normalize(): s for s in snapshots}
         ohlcv_by_date = clean_ohlcv.copy()
         ohlcv_by_date.index = pd.to_datetime(ohlcv_by_date.index).normalize()
@@ -136,12 +141,22 @@ class BacktestEngine:
                 "symbol": snapshot.symbol,
                 "bar_date": bar_date.date().isoformat(),
                 "market_snapshot": snapshot,
-                "fundamentals": dict(fundamentals or {}),
-                "earnings_records": list(earnings_records or []),
+                "fundamentals": historical_fundamentals,
+                "earnings_records": _known_earnings_records(all_earnings_records, bar_date),
                 "portfolio_snapshot": PortfolioSnapshot.from_portfolio(portfolio),
                 "symbol_sector": symbol_sector,
                 "sector_by_symbol": dict(sector_by_symbol or {}),
-                "atr_30d_average": float(atr_30d_average or snapshot.indicators.atr_14),
+                "atr_30d_average": _atr_average_for_bar(
+                    atr_average_by_date,
+                    bar_date,
+                    snapshot.indicators.atr_14,
+                    atr_30d_average,
+                ),
+                "earnings_in_days": _earnings_in_days_until(
+                    bar_date,
+                    all_earnings_records,
+                    historical_fundamentals,
+                ),
                 "target_position_pct": self.config.target_position_pct,
             }
             if macro_regime is not None:
@@ -201,7 +216,7 @@ class BacktestEngine:
                     self.position_manager.register_entry(
                         snapshot.symbol,
                         next_date.date().isoformat(),
-                        float(trade.price),
+                        _portfolio_avg_cost(portfolio, snapshot.symbol, trade.price),
                         float(snapshot.indicators.atr_14),
                     )
                     self.pipeline.register_open_position_context(
@@ -209,6 +224,12 @@ class BacktestEngine:
                         next_date.date().isoformat(),
                         float(trade.price),
                         decision.analyst_signal,
+                    )
+                mechanical_exit = final_state.get("mechanical_exit")
+                if trade is not None and order.action == "SELL" and mechanical_exit is not None:
+                    self.position_manager.confirm_reduction(
+                        snapshot.symbol,
+                        mechanical_exit.trigger,
                     )
                 if order.action in {"BUY", "SELL"} and trade is None: #failure to fill the order, discard prediction from pipeline
                     self.pipeline.discard_prediction(
@@ -250,6 +271,7 @@ class BacktestEngine:
                 fill_price=fill.fill_price if trade is not None else None,
                 fill_reason=fill_reason,
                 weighted_score=decision.weighted_score,
+                earnings_in_days=state.get("earnings_in_days"),
                 error=event_error,
             )
             events.append(event)
@@ -262,8 +284,15 @@ class BacktestEngine:
                     "filled": event.filled,
                     "fill_price": event.fill_price,
                     "weighted_score": event.weighted_score,
+                    "earnings_in_days": event.earnings_in_days,
                     "error": event.error,
                 }
+            )
+            _log_periodic_agent_weight_snapshot(
+                self.pipeline,
+                bar_date.date().isoformat(),
+                index,
+                self.config.agent_weight_log_interval,
             )
             _emit_progress(
                 progress_callback,
@@ -310,6 +339,359 @@ class BacktestEngine:
             equity_curve=equity_curve,
         )
 
+    def run_many(
+        self,
+        ohlcv_by_symbol: Mapping[str, pd.DataFrame],
+        fundamentals_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        earnings_records_by_symbol: Mapping[str, list[Mapping[str, Any]]] | None = None,
+        sector_by_symbol: Mapping[str, str] | None = None,
+        atr_30d_average_by_symbol: Mapping[str, float] | None = None,
+        macro_regime: Any = None,
+        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> BacktestResult:
+        """Run a chronological multi-symbol backtest using one shared portfolio."""
+        if not ohlcv_by_symbol:
+            raise ValueError("ohlcv_by_symbol cannot be empty.")
+
+        normalized_ohlcv = {
+            str(symbol).strip().upper(): frame
+            for symbol, frame in ohlcv_by_symbol.items()
+        }
+        symbols = list(normalized_ohlcv)
+        if any(not symbol for symbol in symbols):
+            raise ValueError("symbols cannot be empty.")
+        if len(set(symbols)) != len(ohlcv_by_symbol):
+            raise ValueError("symbols must be unique after normalization.")
+
+        sector_lookup = {str(key).strip().upper(): value for key, value in dict(sector_by_symbol or {}).items()}
+        fundamentals_lookup = {
+            str(key).strip().upper(): value
+            for key, value in dict(fundamentals_by_symbol or {}).items()
+        }
+        earnings_lookup = {
+            str(key).strip().upper(): value
+            for key, value in dict(earnings_records_by_symbol or {}).items()
+        }
+        atr_lookup = {
+            str(key).strip().upper(): value
+            for key, value in dict(atr_30d_average_by_symbol or {}).items()
+        }
+
+        clean_by_symbol: dict[str, pd.DataFrame] = {}
+        snapshots_by_symbol: dict[str, dict[pd.Timestamp, Any]] = {}
+        dates_by_symbol: dict[str, list[pd.Timestamp]] = {}
+        next_date_by_symbol: dict[str, dict[pd.Timestamp, pd.Timestamp]] = {}
+        atr_average_by_symbol: dict[str, dict[pd.Timestamp, float]] = {}
+
+        for symbol in symbols:
+            clean = _prepare_ohlcv(normalized_ohlcv[symbol])
+            snapshots = compute_market_snapshots(
+                symbol,
+                clean,
+                minimum_history=self.config.minimum_history,
+            )
+            snapshot_dates = [pd.Timestamp(snapshot.timestamp).normalize() for snapshot in snapshots]
+            clean.index = pd.to_datetime(clean.index).normalize()
+            atr_average_by_symbol[symbol] = _rolling_atr_average_by_date(snapshots)
+            clean_by_symbol[symbol] = clean
+            snapshots_by_symbol[symbol] = {
+                pd.Timestamp(snapshot.timestamp).normalize(): snapshot
+                for snapshot in snapshots
+            }
+            dates_by_symbol[symbol] = snapshot_dates
+            next_date_by_symbol[symbol] = {
+                current: nxt
+                for current, nxt in zip(snapshot_dates[:-1], snapshot_dates[1:])
+            }
+
+        work_dates = sorted(
+            {
+                bar_date
+                for symbol in symbols
+                for bar_date in dates_by_symbol[symbol][:-1]
+            }
+        )
+        total_bars = sum(len(dates[:-1]) for dates in dates_by_symbol.values())
+        portfolio = Portfolio(self.config.starting_cash)
+        if work_dates:
+            _reset_portfolio_clock(portfolio, work_dates[0])
+
+        events: list[BacktestEvent] = []
+        decisions: list[dict[str, Any]] = []
+        event_index = 0
+        display_symbol = ",".join(symbols)
+        _emit_progress(
+            progress_callback,
+            {
+                "event": "backtest_started",
+                "symbol": display_symbol,
+                "symbols": symbols,
+                "bars": total_bars,
+                "first_bar": work_dates[0].date().isoformat() if work_dates else None,
+                "last_bar": work_dates[-1].date().isoformat() if work_dates else None,
+            },
+        )
+
+        for bar_date in work_dates:
+            current_prices = {
+                symbol: float(clean_by_symbol[symbol].loc[bar_date]["close"])
+                for symbol in symbols
+                if bar_date in clean_by_symbol[symbol].index
+            }
+            if current_prices:
+                portfolio.update_market_prices(
+                    current_prices,
+                    timestamp=_utc_timestamp(bar_date),
+                )
+
+            pending: list[dict[str, Any]] = []
+            runnable_symbols = [
+                symbol
+                for symbol in symbols
+                if bar_date in next_date_by_symbol[symbol]
+            ]
+            for symbol in runnable_symbols:
+                event_index += 1
+                snapshot = snapshots_by_symbol[symbol][bar_date]
+                next_date = next_date_by_symbol[symbol][bar_date]
+                next_bar = clean_by_symbol[symbol].loc[next_date]
+                sector = sector_lookup.get(symbol, "UNKNOWN")
+                symbol_earnings_records = list(earnings_lookup.get(symbol, []))
+                symbol_fundamentals = _historical_fundamentals(fundamentals_lookup.get(symbol, {}))
+                state = {
+                    "symbol": symbol,
+                    "bar_date": bar_date.date().isoformat(),
+                    "market_snapshot": snapshot,
+                    "fundamentals": symbol_fundamentals,
+                    "earnings_records": _known_earnings_records(symbol_earnings_records, bar_date),
+                    "portfolio_snapshot": PortfolioSnapshot.from_portfolio(portfolio),
+                    "symbol_sector": sector,
+                    "sector_by_symbol": sector_lookup,
+                    "atr_30d_average": _atr_average_for_bar(
+                        atr_average_by_symbol[symbol],
+                        bar_date,
+                        snapshot.indicators.atr_14,
+                        atr_lookup.get(symbol),
+                    ),
+                    "earnings_in_days": _earnings_in_days_until(
+                        bar_date,
+                        symbol_earnings_records,
+                        symbol_fundamentals,
+                    ),
+                    "target_position_pct": self.config.target_position_pct,
+                }
+                if macro_regime is not None:
+                    state["macro_regime"] = macro_regime
+
+                _emit_progress(
+                    progress_callback,
+                    {
+                        "event": "bar_started",
+                        "symbol": symbol,
+                        "bar_index": event_index,
+                        "total_bars": total_bars,
+                        "bar_date": bar_date.date().isoformat(),
+                        "next_fill_date": next_date.date().isoformat(),
+                        "close": float(snapshot.close),
+                        "cash": float(portfolio.get_cash()),
+                        "equity": float(portfolio.get_total_value()),
+                        "positions": len(portfolio.positions),
+                    },
+                )
+                try:
+                    exit_recommendation = self.position_manager.evaluate(
+                        symbol,
+                        snapshot,
+                        portfolio,
+                    )
+                    if exit_recommendation.action != "HOLD":
+                        decision = _mechanical_exit_decision(
+                            snapshot,
+                            exit_recommendation,
+                            portfolio,
+                        )
+                        final_state = {"decision": decision, "mechanical_exit": exit_recommendation}
+                        _log_engine_decision(
+                            self.pipeline,
+                            bar_date.date().isoformat(),
+                            symbol,
+                            decision,
+                        )
+                    else:
+                        final_state = self.pipeline.invoke(state)
+                        decision = final_state["decision"]
+                    order = decision.execution_order
+                    fill = simulate_order_fill(
+                        order,
+                        next_bar,
+                        market_slippage_bps=self.config.market_slippage_bps,
+                    )
+                    event_error = final_state.get("error")
+                except Exception as exc:  # noqa: BLE001 - a bad bar must not abort the backtest.
+                    final_state = {"error": f"{type(exc).__name__}: {exc}"}
+                    decision = _pipeline_error_decision(final_state["error"])
+                    order = decision.execution_order
+                    fill = BacktestFill(False, "HOLD", 0.0, None, "Pipeline error; no order submitted.")
+                    event_error = final_state["error"]
+
+                pending.append(
+                    {
+                        "symbol": symbol,
+                        "bar_date": bar_date,
+                        "next_date": next_date,
+                        "snapshot": snapshot,
+                        "decision": decision,
+                        "order": order,
+                        "fill": fill,
+                        "final_state": final_state,
+                        "event_error": event_error,
+                        "earnings_in_days": state.get("earnings_in_days"),
+                        "event_index": event_index,
+                    }
+                )
+
+            for item in pending:
+                symbol = item["symbol"]
+                bar_date = item["bar_date"]
+                next_date = item["next_date"]
+                decision = item["decision"]
+                order = item["order"]
+                fill = item["fill"]
+                final_state = item["final_state"]
+                trade, fill_reason = self._apply_fill(
+                    portfolio,
+                    symbol,
+                    fill,
+                    _utc_timestamp(next_date),
+                    bar_date.date().isoformat(),
+                )
+                if trade is not None and order.action == "BUY":
+                    self.position_manager.register_entry(
+                        symbol,
+                        next_date.date().isoformat(),
+                        _portfolio_avg_cost(portfolio, symbol, trade.price),
+                        float(item["snapshot"].indicators.atr_14),
+                    )
+                    self.pipeline.register_open_position_context(
+                        symbol,
+                        next_date.date().isoformat(),
+                        float(trade.price),
+                        decision.analyst_signal,
+                    )
+                mechanical_exit = final_state.get("mechanical_exit")
+                if trade is not None and order.action == "SELL" and mechanical_exit is not None:
+                    self.position_manager.confirm_reduction(
+                        symbol,
+                        mechanical_exit.trigger,
+                    )
+                if order.action in {"BUY", "SELL"} and trade is None:
+                    self.pipeline.discard_prediction(
+                        symbol,
+                        bar_date.date().isoformat(),
+                        reason=fill_reason,
+                    )
+
+                snapshot_log_date = (
+                    next_date.date().isoformat()
+                    if fill.filled and trade is not None
+                    else bar_date.date().isoformat()
+                )
+                _log_post_fill_portfolio_snapshot(
+                    self.pipeline,
+                    snapshot_log_date,
+                    portfolio,
+                )
+                event = BacktestEvent(
+                    bar_date=bar_date.date().isoformat(),
+                    fill_date=next_date.date().isoformat() if fill.filled else None,
+                    action=order.action,
+                    final_action=decision.final_action,
+                    quantity=fill.quantity if fill.filled else 0.0,
+                    filled=fill.filled and trade is not None,
+                    fill_price=fill.fill_price if trade is not None else None,
+                    fill_reason=fill_reason,
+                    weighted_score=decision.weighted_score,
+                    earnings_in_days=item.get("earnings_in_days"),
+                    error=item["event_error"],
+                    symbol=symbol,
+                )
+                events.append(event)
+                decisions.append(
+                    {
+                        "symbol": symbol,
+                        "bar_date": event.bar_date,
+                        "fill_date": event.fill_date,
+                        "final_action": event.final_action,
+                        "order_action": event.action,
+                        "filled": event.filled,
+                        "fill_price": event.fill_price,
+                        "weighted_score": event.weighted_score,
+                        "earnings_in_days": event.earnings_in_days,
+                        "error": event.error,
+                    }
+                )
+                _log_periodic_agent_weight_snapshot(
+                    self.pipeline,
+                    bar_date.date().isoformat(),
+                    int(item["event_index"]),
+                    self.config.agent_weight_log_interval,
+                )
+                _emit_progress(
+                    progress_callback,
+                    {
+                        "event": "bar_finished",
+                        "symbol": symbol,
+                        "bar_index": int(item["event_index"]),
+                        "total_bars": total_bars,
+                        "bar_date": event.bar_date,
+                        "final_action": event.final_action,
+                        "order_action": event.action,
+                        "filled": event.filled,
+                        "fill_price": event.fill_price,
+                        "fill_reason": event.fill_reason,
+                        "weighted_score": event.weighted_score,
+                        "cash": float(portfolio.get_cash()),
+                        "equity": float(portfolio.get_total_value()),
+                        "positions": len(portfolio.positions),
+                        "error": event.error,
+                    },
+                )
+
+        latest_prices: dict[str, float] = {}
+        for symbol in symbols:
+            frame = clean_by_symbol[symbol]
+            if not frame.empty:
+                latest_prices[symbol] = float(frame.iloc[-1]["close"])
+        if latest_prices:
+            portfolio.update_market_prices(
+                latest_prices,
+                timestamp=_utc_timestamp(work_dates[-1] if work_dates else pd.Timestamp.utcnow()),
+            )
+
+        equity_curve = portfolio.get_equity_curve()
+        metrics = compute_backtest_metrics(portfolio)
+        _emit_progress(
+            progress_callback,
+            {
+                "event": "backtest_finished",
+                "symbol": display_symbol,
+                "symbols": symbols,
+                "bars": total_bars,
+                "ending_equity": metrics.ending_equity,
+                "total_return": metrics.total_return,
+                "sharpe": metrics.sharpe,
+                "max_drawdown": metrics.max_drawdown,
+                "trades": metrics.total_trades,
+            },
+        )
+        return BacktestResult(
+            symbol=display_symbol,
+            portfolio=portfolio,
+            events=events,
+            metrics=metrics,
+            decisions=pd.DataFrame(decisions),
+            equity_curve=equity_curve,
+        )
     def _apply_fill(
         self,
         portfolio: Portfolio,
@@ -341,21 +723,24 @@ class BacktestEngine:
                 position.symbol,
                 (entry_bar_date, position.avg_cost),
             )
+            sell_quantity = min(fill.quantity, position.quantity)
+            closes_position = sell_quantity >= position.quantity
             trade = portfolio.sell(
                 symbol,
-                min(fill.quantity, position.quantity),
+                sell_quantity,
                 fill.fill_price,
                 commission=self.config.commission_per_trade,
                 timestamp=timestamp,
                 notes=fill.reason,
             )
-            realized_return = (fill.fill_price - entry_price) / entry_price
-            self.pipeline.record_trade_outcome(
-                symbol,
-                entry_date,
-                timestamp.date().isoformat(),
-                realized_return,
-            )
+            if closes_position:
+                realized_return = (fill.fill_price - entry_price) / entry_price
+                self.pipeline.record_trade_outcome(
+                    symbol,
+                    entry_date,
+                    timestamp.date().isoformat(),
+                    realized_return,
+                )
             if symbol.strip().upper() not in portfolio.positions:
                 self._open_entries.pop(symbol.strip().upper(), None)
                 self.position_manager.clear_position(symbol)
@@ -363,6 +748,125 @@ class BacktestEngine:
             return trade, fill.reason
         except ValueError as exc:
             return None, f"Fill rejected by portfolio: {exc}"
+
+
+def _rolling_atr_average_by_date(
+    snapshots: list[Any],
+    window: int = 30,
+) -> dict[pd.Timestamp, float]:
+    values: list[float] = []
+    averages: dict[pd.Timestamp, float] = {}
+    for snapshot in snapshots:
+        current_atr = _positive_or_none(snapshot.indicators.atr_14)
+        if current_atr is None:
+            continue
+        values.append(current_atr)
+        recent = values[-max(1, int(window)):]
+        average = sum(recent) / len(recent)
+        averages[pd.Timestamp(snapshot.timestamp).normalize()] = average
+    return averages
+
+
+def _atr_average_for_bar(
+    atr_average_by_date: Mapping[pd.Timestamp, float],
+    bar_date: pd.Timestamp,
+    current_atr: Any,
+    override: Any = None,
+) -> float:
+    override_value = _positive_or_none(override)
+    if override_value is not None:
+        return override_value
+    current_value = _positive_or_none(current_atr)
+    if current_value is None:
+        raise ValueError("current ATR must be positive.")
+    average = _positive_or_none(atr_average_by_date.get(pd.Timestamp(bar_date).normalize()))
+    return average if average is not None else current_value
+
+
+def _known_earnings_records(
+    earnings_records: list[Mapping[str, Any]],
+    bar_date: pd.Timestamp,
+) -> list[Mapping[str, Any]]:
+    cutoff = pd.Timestamp(bar_date).normalize()
+    known: list[Mapping[str, Any]] = []
+    for record in earnings_records:
+        event_date = _earnings_record_date(record)
+        if event_date is None or event_date <= cutoff:
+            known.append(record)
+    return known
+
+
+def _historical_fundamentals(fundamentals: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop forward-looking yfinance fields from historical replay inputs."""
+    cleaned = dict(fundamentals or {})
+    cleaned.pop("next_earnings_date", None)
+    cleaned.pop("earnings_in_days", None)
+    return cleaned
+
+
+def _earnings_in_days_until(
+    bar_date: pd.Timestamp,
+    earnings_records: list[Mapping[str, Any]],
+    fundamentals: Mapping[str, Any],
+) -> int | None:
+    # Historical replay must not use current yfinance next_earnings_date.
+    # Forward-looking earnings timing must come from explicit point-in-time
+    # earnings records supplied by the caller.
+    del fundamentals
+    current_date = pd.Timestamp(bar_date).normalize()
+    future_dates = [
+        event_date
+        for record in earnings_records
+        for event_date in [_earnings_record_date(record)]
+        if event_date is not None and event_date >= current_date
+    ]
+    if not future_dates:
+        return None
+    return int((min(future_dates) - current_date).days)
+
+
+def _earnings_record_date(record: Mapping[str, Any]) -> pd.Timestamp | None:
+    for key in (
+        "reported_at",
+        "earnings_date",
+        "earningsDate",
+        "date",
+        "Date",
+        "reportDate",
+        "reportedAt",
+    ):
+        if key in record:
+            event_date = _coerce_event_date(record.get(key))
+            if event_date is not None:
+                return event_date
+    return None
+
+
+def _coerce_event_date(value: Any) -> pd.Timestamp | None:
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            timestamp = pd.to_datetime(value, unit="s", utc=True)
+        else:
+            timestamp = pd.to_datetime(value, utc=True)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if pd.isna(timestamp):
+        return None
+    return pd.Timestamp(timestamp).tz_convert(None).normalize()
+
+
+def _positive_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(normalized) or normalized <= 0.0:
+        return None
+    return normalized
 
 
 def _log_post_fill_portfolio_snapshot(
@@ -537,6 +1041,37 @@ def _log_engine_decision(
     if orchestrator is not None and callable(getattr(orchestrator, "_log_decision", None)):
         orchestrator._log_decision(bar_date, symbol, decision)
 
+
+def _log_periodic_agent_weight_snapshot(
+    pipeline: Any,
+    bar_date: str,
+    bar_index: int,
+    interval: int | None,
+) -> None:
+    orchestrator = getattr(pipeline, "orchestrator", None)
+    logger = getattr(orchestrator, "logger", None)
+    if orchestrator is None or logger is None:
+        return
+    cadence = interval
+    if cadence is None:
+        cadence = getattr(getattr(orchestrator, "config", None), "update_window", None)
+    if cadence is None or int(cadence) <= 0 or bar_index % int(cadence) != 0:
+        return
+    logger.log_agent_weights(
+        bar_date=bar_date,
+        weights=dict(getattr(orchestrator, "agent_weights", {})),
+        accuracies=orchestrator.recent_agent_accuracy()
+        if callable(getattr(orchestrator, "recent_agent_accuracy", None))
+        else {},
+        update_reason="periodic_bar_snapshot",
+    )
+
+def _portfolio_avg_cost(portfolio: Portfolio, symbol: str, fallback: float) -> float:
+    position = portfolio.positions.get(symbol.strip().upper())
+    if position is None:
+        return float(fallback)
+    return float(position.avg_cost)
+
 def _pipeline_error_decision(error: str) -> OrchestratorDecision: #if system fails to produce a usable decision, return a fallback decision with HOLD action and 0 confidence
     from agent_schema import AnalystEvidence, AnalystSignal, MacroRegime, RiskDecision
 
@@ -653,7 +1188,3 @@ def _annualized_return(equity_curve: pd.DataFrame, total_return: float) -> float
     if years <= 0:
         return total_return
     return float((1.0 + total_return) ** (1.0 / years) - 1.0)
-
-
-
-

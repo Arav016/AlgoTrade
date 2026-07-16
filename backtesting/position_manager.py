@@ -20,7 +20,7 @@ class PositionExitConfig:
 
     enabled: bool = True
     stop_loss_atr: float = 2.0
-    take_profit_atr: float = 3.0
+    take_profit_atr: float = 2.0
     trailing_stop_pct: float = 0.10
     max_holding_days: int = 30
     take_profit_size_adjustment: Literal[0.3, 0.5, 1.0] = 0.5
@@ -48,7 +48,7 @@ class _PositionExitState:
     entry_atr: float
     peak_price: float
     took_profit: bool = False
-
+    took_time_stop: bool = False
 
 class PositionManager:
     """Fast deterministic position-management layer.
@@ -81,6 +81,8 @@ class PositionManager:
                 peak_price=price,
             )
             return
+        current.entry_price = price
+        current.entry_atr = atr
         current.peak_price = max(current.peak_price, price)
 
     def confirm_reduction(
@@ -94,6 +96,8 @@ class PositionManager:
             return
         if trigger == "take_profit":
             state.took_profit = True
+        elif trigger == "time_stop":
+            state.took_time_stop = True
     def clear_position(self, symbol: str) -> None:
         self._state_by_symbol.pop(_normalize_symbol(symbol), None)
 
@@ -174,7 +178,11 @@ class PositionManager:
                 days_held=days_held,
             )
 
-        if days_held >= self.config.max_holding_days and current_price <= state.entry_price:
+        if (
+            not state.took_time_stop
+            and days_held >= self.config.max_holding_days
+            and current_price <= state.entry_price
+        ):
             return PositionExitRecommendation(
                 action="REDUCE",
                 trigger="time_stop",
