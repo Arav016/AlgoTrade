@@ -280,12 +280,20 @@ class LangGraphTradingPipeline:
                 raise ValueError("macro_regime and analyst_signal are required before risk_node.")
             portfolio = _portfolio_view(state)
             target_pct = _target_position_pct(state, self.orchestrator)
+            proposed_position_pct = _estimate_proposed_position_pct(
+                self.orchestrator.execution_agent,
+                analyst_signal,
+                state["market_snapshot"],
+                portfolio,
+                macro_regime,
+                fallback=target_pct,
+            )
             risk_decision = self.orchestrator.risk_manager.assess_trade(
                 analyst_signal,
                 state["market_snapshot"],
                 portfolio,
                 macro_regime,
-                target_pct,
+                proposed_position_pct if analyst_signal.signal == "BUY" else target_pct,
                 state["symbol_sector"],
                 state["sector_by_symbol"],
                 state["atr_30d_average"],
@@ -293,6 +301,11 @@ class LangGraphTradingPipeline:
             )
             updated = _without_heavy_inputs(state)
             updated["risk_decision"] = risk_decision
+            updated["risk_portfolio_state"] = getattr(
+                self.orchestrator.risk_manager,
+                "last_portfolio_state",
+                None,
+            )
             self.orchestrator._log_agent(
                 state["bar_date"],
                 state["symbol"],
@@ -352,7 +365,6 @@ class LangGraphTradingPipeline:
                 analyst_signal,
                 risk_decision,
                 macro_regime,
-                execution_order,
             )
             weighted_score = self.orchestrator._weighted_score(signal_values)
             consensus_action = self.orchestrator._action_from_score(weighted_score)
@@ -569,6 +581,21 @@ def _mark_skipped(state: TradingState, node: str) -> TradingState:
     return updated
 
 
+
+def _estimate_proposed_position_pct(
+    execution_agent: Any,
+    analyst_signal: AnalystSignal,
+    market_snapshot: MarketSnapshot,
+    portfolio: Any,
+    macro_regime: MacroRegime,
+    fallback: float = 0.0,
+) -> float:
+    estimator = getattr(execution_agent, "estimate_buy_position_pct", None)
+    if callable(estimator):
+        return float(estimator(analyst_signal, market_snapshot, portfolio, macro_regime))
+    return float(fallback)
+
+
 def _target_position_pct(state: Mapping[str, Any], orchestrator: Orchestrator) -> float:
     value = state.get("target_position_pct")
     if value is None:
@@ -599,7 +626,6 @@ def _fallback_decision(state: Mapping[str, Any], orchestrator: Orchestrator) -> 
         "analyst": 0.0,
         "risk_manager": 0.0,
         "macro_watcher": 0.0,
-        "execution": 0.0,
     }
     reasoning_chain = _reasoning_chain(
         state,
@@ -698,6 +724,7 @@ def _reasoning_chain(
             "consensus_action": consensus_action,
         },
         "risk_gate_approved": bool(state.get("risk_decision") and state["risk_decision"].approved),
+        "risk_portfolio_state": state.get("risk_portfolio_state"),
         "execution_action": state.get("execution_order").action if state.get("execution_order") else "HOLD",
         "target_position_pct": target_pct,
         "agent_weights": dict(orchestrator.agent_weights),

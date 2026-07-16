@@ -18,14 +18,13 @@ from .macro_watcher import MacroWatcherAgent
 from .risk_manager import RiskManagerAgent
 
 
-AgentName = Literal["analyst", "risk_manager", "macro_watcher", "execution"]
+AgentName = Literal["analyst", "risk_manager", "macro_watcher"]
 
 
 DEFAULT_AGENT_WEIGHTS: dict[AgentName, float] = {
-    "analyst": 0.25,
-    "risk_manager": 0.25,
-    "macro_watcher": 0.25,
-    "execution": 0.25,
+    "analyst": 0.34,
+    "risk_manager": 0.33,
+    "macro_watcher": 0.33,
 }
 
 
@@ -134,12 +133,20 @@ class Orchestrator:
             getattr(self.analyst, "last_latency_ms", None),
         )
 
+        proposed_position_pct = _estimate_proposed_position_pct(
+            self.execution_agent,
+            analyst_signal,
+            market_snapshot,
+            portfolio,
+            macro_regime,
+            fallback=target_pct,
+        )
         risk_decision = self.risk_manager.assess_trade(
             analyst_signal,
             market_snapshot,
             portfolio,
             macro_regime,
-            target_pct,
+            proposed_position_pct if analyst_signal.signal == "BUY" else target_pct,
             symbol_sector,
             sector_by_symbol,
             atr_30d_average,
@@ -168,7 +175,6 @@ class Orchestrator:
             analyst_signal,
             risk_decision,
             macro_regime,
-            execution_order,
         )
         weighted_score = self._weighted_score(signal_values)
         consensus_action = self._action_from_score(weighted_score)
@@ -391,7 +397,6 @@ class Orchestrator:
         analyst_signal: AnalystSignal,
         risk_decision: RiskDecision,
         macro_regime: MacroRegime,
-        execution_order: ExecutionOrder,
     ) -> dict[AgentName, float]:
         analyst_value = _directional_value(
             analyst_signal.signal,
@@ -405,12 +410,10 @@ class Orchestrator:
             macro_value = macro_regime.confidence
         elif macro_regime.regime == "RISK_OFF":
             macro_value = -macro_regime.confidence
-        execution_value = _directional_value(execution_order.action, 1.0)
         return {
             "analyst": analyst_value,
             "risk_manager": risk_direction,
             "macro_watcher": macro_value,
-            "execution": execution_value,
         }
 
     def _weighted_score(self, signal_values: Mapping[str, float]) -> float:
@@ -629,6 +632,21 @@ def _parse_scalar(value: str) -> Any:
         return int(value)
     except ValueError:
         return value.strip('"\'')
+
+
+
+def _estimate_proposed_position_pct(
+    execution_agent: Any,
+    analyst_signal: AnalystSignal,
+    market_snapshot: MarketSnapshot,
+    portfolio: Portfolio,
+    macro_regime: MacroRegime,
+    fallback: float = 0.0,
+) -> float:
+    estimator = getattr(execution_agent, "estimate_buy_position_pct", None)
+    if callable(estimator):
+        return float(estimator(analyst_signal, market_snapshot, portfolio, macro_regime))
+    return float(fallback)
 
 
 def _coerce_weights(weights: Mapping[str, Any]) -> dict[AgentName, float]:

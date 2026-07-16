@@ -20,7 +20,7 @@ class RiskLimits:
     max_position_pct: float = 0.15
     max_drawdown_pct: float = 0.08
     max_sector_exposure_pct: float = 0.70
-    max_volatility_ratio: float = 1.5
+    max_volatility_ratio: float = 1.3
     earnings_blackout_days: int = 5
 
 
@@ -38,6 +38,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             client=client,
         )
         self.limits = limits or RiskLimits()
+        self.last_portfolio_state: dict[str, Any] | None = None
         _validate_limits(self.limits)
 
     def assess_trade(
@@ -59,6 +60,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         so they reduce exposure and bypass BUY-only risk-addition vetoes.
         The returned size_adjustment is only a recommendation for Execution.
         """
+        self.last_portfolio_state = None
         if analyst_signal.signal == "HOLD":
             return _veto(
                 "Analyst signal is HOLD; no trade risk to approve.",
@@ -75,6 +77,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             sector_by_symbol,
             atr_30d_average,
         )
+        self.last_portfolio_state = dict(portfolio_state)
         hard_veto = self._check_hard_rules(
             market_snapshot,
             symbol_sector,
@@ -124,6 +127,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 "max_drawdown_pct": self.limits.max_drawdown_pct,
                 "max_sector_exposure_pct": self.limits.max_sector_exposure_pct,
                 "max_volatility_ratio": self.limits.max_volatility_ratio,
+                "proposed_position_pct": portfolio_state.get("proposed_position_pct"),
                 "earnings_blackout_days": self.limits.earnings_blackout_days,
             },
             "execution_boundary": (
@@ -150,29 +154,6 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 "Correlated exposure cannot be audited without sector metadata.",
             )
 
-        current_position_pct = state["current_position_pct"]
-        target_pct = state["target_position_pct"]
-        if current_position_pct >= target_pct:
-            return _veto(
-                (
-                    f"Current {market_snapshot.symbol} position is already "
-                    f"{current_position_pct:.1%}, at or above the "
-                    f"{target_pct:.1%} target allocation."
-                ),
-                "No additional exposure should be added to an already target-sized position.",
-            )
-
-        position_pct = state["post_trade_position_pct"]
-        if position_pct > self.limits.max_position_pct:
-            return _veto(
-                (
-                    f"Proposed {market_snapshot.symbol} position is "
-                    f"{position_pct:.1%}, above the "
-                    f"{self.limits.max_position_pct:.1%} position limit."
-                ),
-                "Single-name concentration would exceed the hard portfolio limit.",
-            )
-
         drawdown = state["drawdown_pct"]
         if drawdown > self.limits.max_drawdown_pct:
             return _veto(
@@ -181,17 +162,6 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                     f"{self.limits.max_drawdown_pct:.1%} drawdown limit."
                 ),
                 "Drawdown budget is exhausted, so new risk cannot be added.",
-            )
-
-        sector_exposure = state["post_trade_sector_exposure_pct"]
-        if sector_exposure > self.limits.max_sector_exposure_pct:
-            return _veto(
-                (
-                    f"Post-trade {symbol_sector} exposure would be "
-                    f"{sector_exposure:.1%}, above the "
-                    f"{self.limits.max_sector_exposure_pct:.1%} sector limit."
-                ),
-                "Correlated sector exposure would exceed the hard portfolio limit.",
             )
 
         volatility_ratio = state["volatility_ratio"]
@@ -216,6 +186,60 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 "Binary earnings risk is too close for a new entry.",
             )
 
+        current_position_pct = state["current_position_pct"]
+        if current_position_pct >= self.limits.max_position_pct:
+            return _veto(
+                (
+                    f"Current {market_snapshot.symbol} position is already "
+                    f"{current_position_pct:.1%}, at or above the "
+                    f"{self.limits.max_position_pct:.1%} position limit."
+                ),
+                "No additional exposure should be added to a max-sized position.",
+            )
+
+        exposure_adjustment = _exposure_size_adjustment(
+            current_position_pct=current_position_pct,
+            proposed_position_pct=state["post_trade_position_pct"],
+            current_sector_exposure_pct=state["current_sector_exposure_pct"],
+            max_position_pct=self.limits.max_position_pct,
+            max_sector_exposure_pct=self.limits.max_sector_exposure_pct,
+        )
+        if exposure_adjustment is not None:
+            if exposure_adjustment <= 0.0:
+                return _veto(
+                    (
+                        f"Proposed {market_snapshot.symbol} exposure cannot be reduced enough "
+                        "within the allowed size-adjustment buckets."
+                    ),
+                    "Risk Manager cannot add exposure without exceeding hard allocation limits.",
+                )
+            return RiskDecision(
+                approved=True,
+                size_adjustment=exposure_adjustment,
+                reasoning=(
+                    f"Approved with Risk Manager size_adjustment={exposure_adjustment:.1f} "
+                    f"so proposed {market_snapshot.symbol} exposure stays within the "
+                    f"{self.limits.max_position_pct:.1%} single-name and "
+                    f"{self.limits.max_sector_exposure_pct:.1%} sector limits."
+                ),
+                stress_scenario=(
+                    "The main stress is that even a reduced position can still lose money; "
+                    "Execution should apply this multiplier before computing final shares."
+                ),
+                veto_reason=None,
+            )
+
+        sector_exposure = state["post_trade_sector_exposure_pct"]
+        if sector_exposure > self.limits.max_sector_exposure_pct:
+            return _veto(
+                (
+                    f"Post-trade {symbol_sector} exposure would be "
+                    f"{sector_exposure:.1%}, above the "
+                    f"{self.limits.max_sector_exposure_pct:.1%} sector limit."
+                ),
+                "Correlated sector exposure would exceed the hard portfolio limit.",
+            )
+
         return None
 
     def _portfolio_state(
@@ -229,7 +253,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
     ) -> dict[str, Any]:
         symbol_key = _normalize_key(market_snapshot.symbol)
         sector = _normalize_sector(symbol_sector)
-        target_pct = _validated_pct(target_position_pct, "target_position_pct")
+        proposed_pct = _validated_pct(target_position_pct, "proposed_position_pct")
         atr_average = _positive_float(atr_30d_average, "atr_30d_average")
         current_atr = _positive_float(
             market_snapshot.indicators.atr_14,
@@ -270,7 +294,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 }
             )
 
-        post_trade_position_pct = max(current_symbol_pct, target_pct)
+        post_trade_position_pct = max(current_symbol_pct, proposed_pct)
         post_trade_sector_exposure = (
             current_sector_exposure - current_symbol_pct + post_trade_position_pct
         )
@@ -284,7 +308,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             "symbol": symbol_key,
             "symbol_sector": sector,
             "current_position_pct": current_symbol_pct,
-            "target_position_pct": target_pct,
+            "proposed_position_pct": proposed_pct,
             "post_trade_position_pct": post_trade_position_pct,
             "current_sector_exposure_pct": current_sector_exposure,
             "post_trade_sector_exposure_pct": post_trade_sector_exposure,
@@ -294,6 +318,35 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             "missing_sector_symbols": missing_sector_symbols,
             "positions": positions,
         }
+
+
+
+def _exposure_size_adjustment(
+    current_position_pct: float,
+    proposed_position_pct: float,
+    current_sector_exposure_pct: float,
+    max_position_pct: float,
+    max_sector_exposure_pct: float,
+) -> float | None:
+    requested_add = max(0.0, proposed_position_pct - current_position_pct)
+    if requested_add <= 0.0:
+        return None
+
+    ratios = []
+    if proposed_position_pct > max_position_pct:
+        ratios.append((max_position_pct - current_position_pct) / requested_add)
+
+    proposed_sector_exposure = current_sector_exposure_pct + requested_add
+    if proposed_sector_exposure > max_sector_exposure_pct:
+        ratios.append((max_sector_exposure_pct - current_sector_exposure_pct) / requested_add)
+
+    if not ratios:
+        return None
+    allowed_ratio = max(0.0, min(ratios))
+    for bucket in (1.0, 0.5, 0.3):
+        if bucket <= allowed_ratio:
+            return bucket
+    return 0.0
 
 
 def _validate_limits(limits: RiskLimits) -> None:

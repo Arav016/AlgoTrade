@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import date, timedelta
 from pathlib import Path
@@ -15,11 +15,12 @@ from backtesting import (
     BacktestConfig,
     BacktestEngine,
     DEFAULT_ABLATIONS,
+    RiskDecisionResponseCache,
     build_ablation_pipeline,
 )
 from data.fred_fetcher import DEFAULT_MACRO_SERIES, get_many_macro_series_cached
 from data.sqlite_cache import SQLiteCache
-from data.yfinance_fetcher import fetch_fundamentals, get_ohlcv_cached
+from data.yfinance_fetcher import get_fundamentals_cached, get_ohlcv_cached
 from backtesting.run_paths import default_llm_cache_path, default_market_cache_db
 from decision_logging import DecisionLogger
 from paper_trading import AlpacaAPIError, AlpacaPaperClient, PaperTradingConfig, PaperTradingRunner
@@ -44,11 +45,15 @@ def _load_market_inputs(
         end=end,
         cache=cache,
     )
-    fundamentals = fetch_fundamentals(symbol) if include_fundamentals else {}
+    fundamentals = get_fundamentals_cached(symbol, cache=cache) if include_fundamentals else {}
     return ohlcv, fundamentals, MacroWatcherAgent(series_by_id=macro_series)
 
 
 
+
+
+def _risk_llm_cache_path(analyst_cache: Path) -> Path:
+    return Path(analyst_cache).with_name("risk_manager_llm_cache.json")
 
 
 def _macro_start(start: str, lookback_days: int) -> str:
@@ -103,7 +108,7 @@ def backtest(
     llm_cache: Path = typer.Option(default_llm_cache_path(), help="Analyst LLM cache."),
     output: Path = typer.Option(Path("data/cache/runs/backtest/latest_metrics.csv"), help="Metrics CSV output."),
     weights_output: Path = typer.Option(Path("data/cache/runs/backtest/latest_agent_weight_history.csv"), help="Weight-history CSV output."),
-    include_fundamentals: bool = typer.Option(False, help="Fetch yfinance fundamentals before running."),
+    include_fundamentals: bool = typer.Option(False, help="Opt in to current yfinance fundamentals. Disabled by default to avoid lookahead bias in historical tests."),
     macro_lookback_days: int = typer.Option(800, help="Extra FRED macro history loaded before the backtest start date."),
 ) -> None:
     """Run one full-system historical backtest."""
@@ -121,6 +126,7 @@ def backtest(
         analyst_agent=AnalystAgent(),
         macro_watcher=macro_watcher,
         analyst_cache=AnalystResponseCache(llm_cache),
+        risk_cache=RiskDecisionResponseCache(_risk_llm_cache_path(llm_cache)),
         orchestrator_config=OrchestratorConfig(),
         logger=logger,
     )
@@ -168,7 +174,7 @@ def ablation(
     cache_db: Path = typer.Option(default_market_cache_db(), help="SQLite market-data cache."),
     llm_cache: Path = typer.Option(default_llm_cache_path(), help="Analyst LLM cache."),
     output: Path = typer.Option(Path("data/cache/runs/ablation/latest_ablation_results.csv"), help="Ablation CSV output."),
-    include_fundamentals: bool = typer.Option(False, help="Fetch yfinance fundamentals before running."),
+    include_fundamentals: bool = typer.Option(False, help="Opt in to current yfinance fundamentals. Disabled by default to avoid lookahead bias in historical tests."),
     decision_db: Path = typer.Option(Path("data/cache/runs/ablation/ablation_decisions.db"), help="Base SQLite decision log path. One DB is created per ablation config."),
     macro_lookback_days: int = typer.Option(800, help="Extra FRED macro history loaded before the backtest start date."),
 ) -> None:
@@ -190,6 +196,7 @@ def ablation(
             analyst_agent=analyst,
             macro_watcher=macro_watcher,
             analyst_cache=analyst_cache,
+            risk_cache=RiskDecisionResponseCache(_risk_llm_cache_path(llm_cache)),
             orchestrator_config=OrchestratorConfig(),
             logger=DecisionLogger(_decision_db_for_config(decision_db, config.name)),
         )
@@ -238,7 +245,7 @@ def paper(
     decision_db: Path = typer.Option(Path("data/cache/runs/paper/paper_decisions.db"), help="Paper decision logging DB."),
     llm_cache: Path = typer.Option(default_llm_cache_path(), help="Analyst LLM cache."),
     lookback_days: int = typer.Option(120, help="Daily OHLCV lookback used for indicators."),
-    include_fundamentals: bool = typer.Option(False, help="Fetch yfinance fundamentals before each decision."),
+    include_fundamentals: bool = typer.Option(False, help="Opt in to current yfinance fundamentals before each paper decision."),
     loop: bool = typer.Option(False, "--loop", help="Run daily at 9:35 AM ET instead of one immediate cycle."),
 ) -> None:
     """Run Alpaca paper trading after RUN_ALPACA_PAPER_TRADING=1 is set."""
@@ -252,6 +259,7 @@ def paper(
             analyst_agent=AnalystAgent(),
             macro_watcher=_paper_macro_watcher(cache_db, lookback_days),
             analyst_cache=AnalystResponseCache(llm_cache),
+            risk_cache=RiskDecisionResponseCache(_risk_llm_cache_path(llm_cache)),
             orchestrator_config=OrchestratorConfig(),
             logger=logger,
         )
