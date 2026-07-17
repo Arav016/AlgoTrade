@@ -313,6 +313,11 @@ class LangGraphTradingPipeline:
                 risk_decision,
                 getattr(self.orchestrator.risk_manager, "last_latency_ms", None),
             )
+            self.orchestrator._log_risk_audit(
+                state["bar_date"],
+                state["symbol"],
+                getattr(self.orchestrator.risk_manager, "last_risk_audit", None),
+            )
             return updated
         except Exception as exc:  # noqa: BLE001
             return _state_error(state, "risk", exc)

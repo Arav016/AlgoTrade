@@ -412,6 +412,7 @@ def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]
     metrics_json_path = config.output_dir / "metrics.json"
     events_path = config.output_dir / "events.csv"
     decisions_path = config.output_dir / "decisions.csv"
+    risk_audit_path = config.output_dir / "risk_audit.csv"
     trades_path = config.output_dir / "trades.csv"
     equity_path = config.output_dir / "equity_curve.csv"
     returns_path = config.output_dir / "returns.csv"
@@ -424,6 +425,7 @@ def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]
     config_path.write_text(json.dumps(config_jsonable(asdict(config)), indent=2, sort_keys=True), encoding="utf-8")
     pd.DataFrame([asdict(event) for event in result.events]).to_csv(events_path, index=False)
     result.decisions.to_csv(decisions_path, index=False)
+    DecisionLogger(config.decision_db).get_risk_audit_logs().to_csv(risk_audit_path, index=False)
     _trades_frame(result.portfolio).to_csv(trades_path, index=False)
     equity_curve = result.portfolio.get_equity_curve()
     equity_curve.to_csv(equity_path, index=False)
@@ -437,6 +439,7 @@ def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]
         "decision_log_db": config.decision_db,
         "events_csv": events_path,
         "decisions_csv": decisions_path,
+        "risk_audit_csv": risk_audit_path,
         "trades_csv": trades_path,
         "equity_curve_csv": equity_path,
         "returns_csv": returns_path,

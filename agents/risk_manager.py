@@ -39,6 +39,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         )
         self.limits = limits or RiskLimits()
         self.last_portfolio_state: dict[str, Any] | None = None
+        self.last_risk_audit: dict[str, Any] | None = None
         _validate_limits(self.limits)
 
     def assess_trade(
@@ -61,14 +62,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         The returned size_adjustment is only a recommendation for Execution.
         """
         self.last_portfolio_state = None
-        if analyst_signal.signal == "HOLD":
-            return _veto(
-                "Analyst signal is HOLD; no trade risk to approve.",
-                "No new long exposure is added.",
-            )
-        if analyst_signal.signal == "SELL":
-            return _approve_or_veto_exit(analyst_signal, market_snapshot, portfolio)
-
+        self.last_risk_audit = None
         portfolio_state = self._portfolio_state(
             market_snapshot,
             portfolio,
@@ -78,6 +72,33 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             atr_30d_average,
         )
         self.last_portfolio_state = dict(portfolio_state)
+
+        if analyst_signal.signal == "HOLD":
+            decision = _veto(
+                "Analyst signal is HOLD; no trade risk to approve.",
+                "No new long exposure is added.",
+            )
+            self.last_risk_audit = _risk_audit_payload(
+                analyst_signal,
+                portfolio_state,
+                self.limits,
+                earnings_in_days,
+                decision,
+                "analyst_hold",
+            )
+            return decision
+        if analyst_signal.signal == "SELL":
+            decision = _approve_or_veto_exit(analyst_signal, market_snapshot, portfolio)
+            self.last_risk_audit = _risk_audit_payload(
+                analyst_signal,
+                portfolio_state,
+                self.limits,
+                earnings_in_days,
+                decision,
+                "sell_exit",
+            )
+            return decision
+
         hard_veto = self._check_hard_rules(
             market_snapshot,
             symbol_sector,
@@ -85,6 +106,14 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             earnings_in_days,
         )
         if hard_veto is not None:
+            self.last_risk_audit = _risk_audit_payload(
+                analyst_signal,
+                portfolio_state,
+                self.limits,
+                earnings_in_days,
+                hard_veto,
+                "python_hard_rule",
+            )
             return hard_veto
 
         context = self.build_context(
@@ -96,7 +125,15 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         )
         decision = self.run(context)
         if decision.approved and decision.veto_reason:
-            return decision.model_copy(update={"veto_reason": None})
+            decision = decision.model_copy(update={"veto_reason": None})
+        self.last_risk_audit = _risk_audit_payload(
+            analyst_signal,
+            portfolio_state,
+            self.limits,
+            earnings_in_days,
+            decision,
+            "llm_judgment",
+        )
         return decision
 
     def build_context(
@@ -319,6 +356,75 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             "positions": positions,
         }
 
+
+
+
+def _risk_audit_payload(
+    analyst_signal: AnalystSignal,
+    portfolio_state: Mapping[str, Any],
+    limits: RiskLimits,
+    earnings_in_days: int | None,
+    decision: RiskDecision,
+    decision_stage: str,
+) -> dict[str, Any]:
+    thresholds = {
+        "max_position_pct": limits.max_position_pct,
+        "max_drawdown_pct": limits.max_drawdown_pct,
+        "max_sector_exposure_pct": limits.max_sector_exposure_pct,
+        "max_volatility_ratio": limits.max_volatility_ratio,
+        "earnings_blackout_days": limits.earnings_blackout_days,
+    }
+    values = {
+        "current_position_pct": portfolio_state.get("current_position_pct"),
+        "proposed_position_pct": portfolio_state.get("proposed_position_pct"),
+        "post_trade_position_pct": portfolio_state.get("post_trade_position_pct"),
+        "current_sector_exposure_pct": portfolio_state.get("current_sector_exposure_pct"),
+        "post_trade_sector_exposure_pct": portfolio_state.get("post_trade_sector_exposure_pct"),
+        "drawdown_pct": portfolio_state.get("drawdown_pct"),
+        "current_atr": portfolio_state.get("current_atr"),
+        "atr_30d_average": portfolio_state.get("atr_30d_average"),
+        "volatility_ratio": portfolio_state.get("volatility_ratio"),
+        "earnings_in_days": earnings_in_days,
+        "missing_sector_symbols": portfolio_state.get("missing_sector_symbols", []),
+    }
+    breaches = {
+        "missing_sector_metadata": bool(portfolio_state.get("missing_sector_symbols")),
+        "current_position_at_or_above_limit": (
+            float(portfolio_state.get("current_position_pct") or 0.0) >= limits.max_position_pct
+        ),
+        "post_trade_position_above_limit": (
+            float(portfolio_state.get("post_trade_position_pct") or 0.0) > limits.max_position_pct
+        ),
+        "drawdown_above_limit": (
+            float(portfolio_state.get("drawdown_pct") or 0.0) > limits.max_drawdown_pct
+        ),
+        "post_trade_sector_above_limit": (
+            float(portfolio_state.get("post_trade_sector_exposure_pct") or 0.0)
+            > limits.max_sector_exposure_pct
+        ),
+        "volatility_above_limit": (
+            float(portfolio_state.get("volatility_ratio") or 0.0) > limits.max_volatility_ratio
+        ),
+        "inside_earnings_blackout": _earnings_blackout_applies(
+            earnings_in_days,
+            limits.earnings_blackout_days,
+        ),
+    }
+    return {
+        "symbol": portfolio_state.get("symbol"),
+        "symbol_sector": portfolio_state.get("symbol_sector"),
+        "analyst_signal": analyst_signal.signal,
+        "decision_stage": decision_stage,
+        "thresholds": thresholds,
+        "values": values,
+        "breaches": breaches,
+        "positions": portfolio_state.get("positions", []),
+        "decision": {
+            "approved": decision.approved,
+            "size_adjustment": decision.size_adjustment,
+            "veto_reason": decision.veto_reason,
+        },
+    }
 
 
 def _exposure_size_adjustment(

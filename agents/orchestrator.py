@@ -159,6 +159,11 @@ class Orchestrator:
             risk_decision,
             getattr(self.risk_manager, "last_latency_ms", None),
         )
+        self._log_risk_audit(
+            bar_date,
+            symbol,
+            getattr(self.risk_manager, "last_risk_audit", None),
+        )
 
         execution_order = self.execution_agent.create_order(
             analyst_signal,
@@ -508,6 +513,19 @@ class Orchestrator:
             output=output,
             latency_ms=latency_ms,
         )
+
+
+    def _log_risk_audit(
+        self,
+        bar_date: str | date | datetime,
+        symbol: str,
+        audit: Mapping[str, Any] | None,
+    ) -> None:
+        if self.logger is None or audit is None:
+            return
+        log_method = getattr(self.logger, "log_risk_audit", None)
+        if callable(log_method):
+            log_method(bar_date, symbol, audit)
 
     def _log_decision(
         self,

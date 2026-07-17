@@ -98,6 +98,39 @@ class DecisionLogger:
                 CREATE INDEX IF NOT EXISTS idx_agent_weight_logs_bar_date
                     ON agent_weight_logs (bar_date);
 
+                CREATE TABLE IF NOT EXISTS risk_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    bar_date TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    analyst_signal TEXT NOT NULL,
+                    approved INTEGER NOT NULL,
+                    size_adjustment REAL NOT NULL,
+                    veto_reason TEXT,
+                    max_position_pct REAL NOT NULL,
+                    max_drawdown_pct REAL NOT NULL,
+                    max_sector_exposure_pct REAL NOT NULL,
+                    max_volatility_ratio REAL NOT NULL,
+                    earnings_blackout_days INTEGER NOT NULL,
+                    current_position_pct REAL,
+                    proposed_position_pct REAL,
+                    post_trade_position_pct REAL,
+                    current_sector_exposure_pct REAL,
+                    post_trade_sector_exposure_pct REAL,
+                    drawdown_pct REAL,
+                    current_atr REAL,
+                    atr_30d_average REAL,
+                    volatility_ratio REAL,
+                    earnings_in_days INTEGER,
+                    breaches_json TEXT NOT NULL,
+                    values_json TEXT NOT NULL,
+                    thresholds_json TEXT NOT NULL,
+                    positions_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_risk_audit_logs_lookup
+                    ON risk_audit_logs (ticker, bar_date);
+
                 CREATE TABLE IF NOT EXISTS run_metadata (
                     key TEXT PRIMARY KEY,
                     timestamp TEXT NOT NULL,
@@ -272,6 +305,64 @@ class DecisionLogger:
             )
         return normalized_key
 
+
+    def log_risk_audit(
+        self,
+        bar_date: str | date | datetime,
+        ticker: str,
+        audit: Mapping[str, Any],
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Persist Risk Manager thresholds and observed values for one ticker/bar."""
+        thresholds = _loads_mapping(audit.get("thresholds"))
+        values = _loads_mapping(audit.get("values"))
+        decision = _loads_mapping(audit.get("decision"))
+        with self._connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO risk_audit_logs (
+                    timestamp, bar_date, ticker, analyst_signal, approved,
+                    size_adjustment, veto_reason, max_position_pct,
+                    max_drawdown_pct, max_sector_exposure_pct, max_volatility_ratio,
+                    earnings_blackout_days, current_position_pct, proposed_position_pct,
+                    post_trade_position_pct, current_sector_exposure_pct,
+                    post_trade_sector_exposure_pct, drawdown_pct, current_atr,
+                    atr_30d_average, volatility_ratio, earnings_in_days,
+                    breaches_json, values_json, thresholds_json, positions_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _timestamp_key(timestamp),
+                    _date_key(bar_date),
+                    _normalize_ticker(ticker),
+                    str(audit.get("analyst_signal") or "UNKNOWN"),
+                    1 if bool(decision.get("approved")) else 0,
+                    float(decision.get("size_adjustment") or 0.0),
+                    decision.get("veto_reason"),
+                    float(thresholds.get("max_position_pct")),
+                    float(thresholds.get("max_drawdown_pct")),
+                    float(thresholds.get("max_sector_exposure_pct")),
+                    float(thresholds.get("max_volatility_ratio")),
+                    int(thresholds.get("earnings_blackout_days")),
+                    _nullable_float(values.get("current_position_pct")),
+                    _nullable_float(values.get("proposed_position_pct")),
+                    _nullable_float(values.get("post_trade_position_pct")),
+                    _nullable_float(values.get("current_sector_exposure_pct")),
+                    _nullable_float(values.get("post_trade_sector_exposure_pct")),
+                    _nullable_float(values.get("drawdown_pct")),
+                    _nullable_float(values.get("current_atr")),
+                    _nullable_float(values.get("atr_30d_average")),
+                    _nullable_float(values.get("volatility_ratio")),
+                    _nullable_int(values.get("earnings_in_days")),
+                    _to_json(audit.get("breaches") or {}),
+                    _to_json(values),
+                    _to_json(thresholds),
+                    _to_json(audit.get("positions") or []),
+                ),
+            )
+            return int(cursor.lastrowid)
+
     def log_portfolio_snapshot(
         self,
         bar_date: str | date | datetime,
@@ -344,6 +435,14 @@ class DecisionLogger:
         end: str | date | datetime | None = None,
     ) -> pd.DataFrame:
         return self._read_table("decisions", ticker=ticker, start=start, end=end)
+
+    def get_risk_audit_logs(
+        self,
+        ticker: str | None = None,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> pd.DataFrame:
+        return self._read_table("risk_audit_logs", ticker=ticker, start=start, end=end)
 
     def get_agent_weights(
         self,
@@ -435,6 +534,12 @@ class DecisionLogger:
 
 
 
+
+def _loads_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    return {}
+
 def _loads_json_object(raw: Any) -> dict[str, Any]:
     if raw is None or raw == "":
         return {}
@@ -505,6 +610,12 @@ def _normalize_action(action: str) -> str:
     if not normalized:
         raise ValueError("final_action cannot be empty.")
     return normalized
+
+
+def _nullable_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
 
 
 def _nullable_float(value: float | None) -> float | None:
