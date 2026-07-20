@@ -25,6 +25,11 @@ they passed:
 - realized volatility vs. the configured regime limit
 - earnings-date blackout window
 
+These configured limits are already tightened automatically under a
+RISK_OFF regime. Do not apply an additional macro-driven discount on
+top of them — that adjustment has already been made before you were
+called
+
 You are being asked about everything those checks cannot see.
 
 ## THESIS QUALITY

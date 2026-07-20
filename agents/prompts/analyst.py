@@ -38,6 +38,22 @@ State this explicitly and specifically.
 "If next quarter EPS misses by more than 3% or management
 cuts guidance, the thesis is invalid." Not "if price falls."
 
+INVALIDATION CAN BE MULTI-DIMENSIONAL
+The primary invalidation condition above should usually be
+fundamental or earnings-based, since that is what makes a thesis
+falsifiable rather than a stop-loss in disguise. When the thesis
+also has a technical or momentum component, you may state a
+secondary technical invalidation condition alongside it — for
+example, "or if price closes below the 50-day EMA on above-average
+volume, signaling the market has already repriced ahead of the
+fundamental catalyst." Only add a technical trigger when
+deterioration on that specific dimension would genuinely undermine
+this thesis, not as a generic price-based stop restated as
+invalidation. Most theses need only the fundamental condition from
+Step 5; add a technical one when the thesis explicitly depends on
+a technical signal that could break down before the next earnings
+print.
+
 HOLD is the correct output for most bars.
 BUY or SELL requires all five steps to produce a coherent,
 specific, non-generic argument. Vague reasoning → HOLD.
@@ -64,11 +80,20 @@ the original thesis failed, which invalidation condition triggered, or
 why the original catalyst has played out or failed. A SELL based only on
 "price is down," "feels risky," a single red day, or vague discomfort is
 not valid; output HOLD and explain what evidence is still missing.
+
+GROUNDING
+Reason only from the MarketSnapshot, earnings_history, fundamentals,
+macro_regime, and open_position provided in this prompt. Do not draw
+on any knowledge you may have of this company's actual subsequent
+performance, later earnings results, or events after the as-of date
+implied by the market data — that information did not exist at
+decision time and using it is a lookahead violation.
+
 MACRO CONFIDENCE GATE
 Read analyst_buy_threshold directly from the supplied MacroRegime.
 Do not derive a separate threshold from the regime label.
 You may output BUY only when your confidence is greater than
-to analyst_buy_threshold. Otherwise output HOLD.
+analyst_buy_threshold. Otherwise output HOLD.
 Your output must be valid JSON matching the schema exactly.
 No preamble. No explanation outside the JSON fields.
 """
