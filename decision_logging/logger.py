@@ -40,6 +40,7 @@ class DecisionLogger:
 
     def _init_schema(self) -> None:
         with self._connection() as conn:
+            self._migrate_decisions_score_column(conn)
             self._migrate_decisions_reasoning_nullable(conn)
             conn.executescript(
                 """
@@ -62,7 +63,7 @@ class DecisionLogger:
                     bar_date TEXT NOT NULL,
                     ticker TEXT NOT NULL,
                     final_action TEXT NOT NULL,
-                    weighted_score REAL,
+                    consensus_score REAL,
                     analyst_signal TEXT,
                     risk_decision TEXT,
                     macro_regime TEXT,
@@ -85,18 +86,6 @@ class DecisionLogger:
 
                 CREATE INDEX IF NOT EXISTS idx_portfolio_snapshots_bar_date
                     ON portfolio_snapshots (bar_date);
-
-                CREATE TABLE IF NOT EXISTS agent_weight_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT NOT NULL,
-                    bar_date TEXT NOT NULL,
-                    weights_json TEXT NOT NULL,
-                    accuracies_json TEXT,
-                    update_reason TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_agent_weight_logs_bar_date
-                    ON agent_weight_logs (bar_date);
 
                 CREATE TABLE IF NOT EXISTS risk_audit_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -139,6 +128,24 @@ class DecisionLogger:
                 """
             )
 
+    def _migrate_decisions_score_column(
+        self,
+        conn: sqlite3.Connection,
+    ) -> None:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
+        ).fetchone()
+        if table_exists is None:
+            return
+
+        columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(decisions)")
+        }
+        if "consensus_score" in columns or "weighted_score" not in columns:
+            return
+
+        conn.execute("ALTER TABLE decisions RENAME COLUMN weighted_score TO consensus_score")
+
     def _migrate_decisions_reasoning_nullable(
         self,
         conn: sqlite3.Connection,
@@ -166,7 +173,7 @@ class DecisionLogger:
                 bar_date TEXT NOT NULL,
                 ticker TEXT NOT NULL,
                 final_action TEXT NOT NULL,
-                weighted_score REAL,
+                consensus_score REAL,
                 analyst_signal TEXT,
                 risk_decision TEXT,
                 macro_regime TEXT,
@@ -175,12 +182,12 @@ class DecisionLogger:
             );
 
             INSERT INTO decisions (
-                id, timestamp, bar_date, ticker, final_action, weighted_score,
+                id, timestamp, bar_date, ticker, final_action, consensus_score,
                 analyst_signal, risk_decision, macro_regime, execution_order,
                 full_reasoning_chain
             )
             SELECT
-                id, timestamp, bar_date, ticker, final_action, weighted_score,
+                id, timestamp, bar_date, ticker, final_action, consensus_score,
                 analyst_signal, risk_decision, macro_regime, execution_order,
                 full_reasoning_chain
             FROM decisions_legacy;
@@ -223,7 +230,7 @@ class DecisionLogger:
         bar_date: str | date | datetime,
         ticker: str,
         final_action: str,
-        weighted_score: float | None = None,
+        consensus_score: float | None = None,
         analyst_signal: Any = None,
         risk_decision: Any = None,
         macro_regime: Any = None,
@@ -236,7 +243,7 @@ class DecisionLogger:
             cursor = conn.execute(
                 """
                 INSERT INTO decisions (
-                    timestamp, bar_date, ticker, final_action, weighted_score,
+                    timestamp, bar_date, ticker, final_action, consensus_score,
                     analyst_signal, risk_decision, macro_regime, execution_order,
                     full_reasoning_chain
                 )
@@ -247,39 +254,12 @@ class DecisionLogger:
                     _date_key(bar_date),
                     _normalize_ticker(ticker),
                     _normalize_action(final_action),
-                    _nullable_float(weighted_score),
+                    _nullable_float(consensus_score),
                     _optional_json(analyst_signal),
                     _optional_json(risk_decision),
                     _optional_json(macro_regime),
                     _optional_json(execution_order),
                     _optional_json(full_reasoning_chain),
-                ),
-            )
-            return int(cursor.lastrowid)
-
-    def log_agent_weights(
-        self,
-        bar_date: str | date | datetime,
-        weights: Any,
-        accuracies: Any = None,
-        update_reason: str | None = None,
-        timestamp: datetime | None = None,
-    ) -> int:
-        """Persist orchestrator agent-weight evolution."""
-        with self._connection() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO agent_weight_logs (
-                    timestamp, bar_date, weights_json, accuracies_json, update_reason
-                )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    _timestamp_key(timestamp),
-                    _date_key(bar_date),
-                    _to_json(weights),
-                    _optional_json(accuracies),
-                    update_reason,
                 ),
             )
             return int(cursor.lastrowid)
@@ -443,51 +423,6 @@ class DecisionLogger:
         end: str | date | datetime | None = None,
     ) -> pd.DataFrame:
         return self._read_table("risk_audit_logs", ticker=ticker, start=start, end=end)
-
-    def get_agent_weights(
-        self,
-        start: str | date | datetime | None = None,
-        end: str | date | datetime | None = None,
-    ) -> pd.DataFrame:
-        return self._read_table("agent_weight_logs", start=start, end=end)
-
-    def get_agent_weight_history(
-        self,
-        start: str | date | datetime | None = None,
-        end: str | date | datetime | None = None,
-    ) -> pd.DataFrame:
-        """Return weight evolution in chart-friendly wide format."""
-        raw = self.get_agent_weights(start=start, end=end)
-        if raw.empty:
-            return pd.DataFrame(columns=["bar_date", "timestamp", "update_reason"])
-
-        rows: list[dict[str, Any]] = []
-        for _, row in raw.iterrows():
-            weights = _loads_json_object(row.get("weights_json"))
-            accuracies = _loads_json_object(row.get("accuracies_json"))
-            parsed: dict[str, Any] = {
-                "bar_date": row["bar_date"],
-                "timestamp": row["timestamp"],
-                "update_reason": row.get("update_reason"),
-            }
-            for agent_name, value in weights.items():
-                parsed[f"{agent_name}_weight"] = value
-            for agent_name, value in accuracies.items():
-                parsed[f"{agent_name}_accuracy"] = value
-            rows.append(parsed)
-        return pd.DataFrame(rows).sort_values(["bar_date", "timestamp"])
-
-    def export_agent_weight_history_csv(
-        self,
-        output_path: str | Path,
-        start: str | date | datetime | None = None,
-        end: str | date | datetime | None = None,
-    ) -> Path:
-        """Write weight evolution data for plotting/reporting."""
-        output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        self.get_agent_weight_history(start=start, end=end).to_csv(output, index=False)
-        return output
 
     def get_portfolio_snapshots(
         self,

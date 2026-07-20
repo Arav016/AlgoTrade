@@ -26,14 +26,13 @@ class AblationConfig:
     name: str
     use_risk_manager: bool
     use_macro_watcher: bool
-    adaptive_weights: bool
+
 
 
 DEFAULT_ABLATIONS = (
-    AblationConfig("1_analyst_only", use_risk_manager=False, use_macro_watcher=False, adaptive_weights=False),
-    AblationConfig("2_analyst_risk", use_risk_manager=True, use_macro_watcher=False, adaptive_weights=False),
-    AblationConfig("3_analyst_risk_macro", use_risk_manager=True, use_macro_watcher=True, adaptive_weights=False),
-    AblationConfig("4_full_system", use_risk_manager=True, use_macro_watcher=True, adaptive_weights=True),
+    AblationConfig("1_analyst_only", use_risk_manager=False, use_macro_watcher=False),
+    AblationConfig("2_analyst_risk", use_risk_manager=True, use_macro_watcher=False),
+    AblationConfig("3_full_system", use_risk_manager=True, use_macro_watcher=True),
 )
 
 
@@ -245,18 +244,6 @@ def build_ablation_pipeline(
 ) -> LangGraphTradingPipeline:
     """Wire a LangGraph pipeline with null agents where the ablation disables them."""
     base_config = orchestrator_config or OrchestratorConfig()
-    if not config.adaptive_weights:
-        base_config = OrchestratorConfig(
-            buy_threshold=base_config.buy_threshold,
-            sell_threshold=base_config.sell_threshold,
-            default_target_position_pct=base_config.default_target_position_pct,
-            agent_weights=dict(base_config.agent_weights),
-            update_window=10**9,
-            learning_rate=0.0,
-            min_weight=base_config.min_weight,
-            max_weight=base_config.max_weight,
-            neutral_return_band=base_config.neutral_return_band,
-        )
 
     analyst = CachedAnalystAgent(analyst_agent, analyst_cache)
     macro = macro_watcher if config.use_macro_watcher else NullMacroWatcher()

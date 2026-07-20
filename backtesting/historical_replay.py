@@ -615,7 +615,7 @@ def _progress_printer(progress_every: int):
                     f"[{datetime.now().strftime('%H:%M:%S')}] Decision {index}/{total} "
                     f"{event.get('symbol', '')} {event.get('bar_date')}: "
                     f"final={action}, order={event.get('order_action')}, "
-                    f"{fill_text}, score={float(event.get('weighted_score', 0.0)):.3f}, "
+                    f"{fill_text}, score={float(event.get('consensus_score', 0.0)):.3f}, "
                     f"equity={float(event.get('equity', 0.0)):.2f}",
                     flush=True,
                 )

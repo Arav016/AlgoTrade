@@ -27,7 +27,6 @@ class BacktestConfig:
     minimum_history: int = 50
     target_position_pct: float | None = None
     position_exit_config: PositionExitConfig = field(default_factory=PositionExitConfig)
-    agent_weight_log_interval: int | None = None
 
 
 @dataclass(frozen=True)
@@ -56,7 +55,7 @@ class BacktestEvent:
     filled: bool
     fill_price: float | None
     fill_reason: str
-    weighted_score: float
+    consensus_score: float
     earnings_in_days: int | None = None
     error: str | None = None
     symbol: str = ""
@@ -83,7 +82,6 @@ class BacktestEngine:
     ) -> None:
         self.pipeline = pipeline
         self.config = config or BacktestConfig()
-        self._open_entries: dict[str, tuple[str, float]] = {}
         self.position_manager = PositionManager(self.config.position_exit_config)
 
     def run(
@@ -270,7 +268,7 @@ class BacktestEngine:
                 filled=fill.filled and trade is not None,
                 fill_price=fill.fill_price if trade is not None else None,
                 fill_reason=fill_reason,
-                weighted_score=decision.weighted_score,
+                consensus_score=decision.consensus_score,
                 earnings_in_days=state.get("earnings_in_days"),
                 error=event_error,
             )
@@ -283,16 +281,10 @@ class BacktestEngine:
                     "order_action": event.action,
                     "filled": event.filled,
                     "fill_price": event.fill_price,
-                    "weighted_score": event.weighted_score,
+                    "consensus_score": event.consensus_score,
                     "earnings_in_days": event.earnings_in_days,
                     "error": event.error,
                 }
-            )
-            _log_periodic_agent_weight_snapshot(
-                self.pipeline,
-                bar_date.date().isoformat(),
-                index,
-                self.config.agent_weight_log_interval,
             )
             _emit_progress(
                 progress_callback,
@@ -307,7 +299,7 @@ class BacktestEngine:
                     "filled": event.filled,
                     "fill_price": event.fill_price,
                     "fill_reason": event.fill_reason,
-                    "weighted_score": event.weighted_score,
+                    "consensus_score": event.consensus_score,
                     "cash": float(portfolio.get_cash()),
                     "equity": float(portfolio.get_total_value()),
                     "positions": len(portfolio.positions),
@@ -610,7 +602,7 @@ class BacktestEngine:
                     filled=fill.filled and trade is not None,
                     fill_price=fill.fill_price if trade is not None else None,
                     fill_reason=fill_reason,
-                    weighted_score=decision.weighted_score,
+                    consensus_score=decision.consensus_score,
                     earnings_in_days=item.get("earnings_in_days"),
                     error=item["event_error"],
                     symbol=symbol,
@@ -625,16 +617,10 @@ class BacktestEngine:
                         "order_action": event.action,
                         "filled": event.filled,
                         "fill_price": event.fill_price,
-                        "weighted_score": event.weighted_score,
+                        "consensus_score": event.consensus_score,
                         "earnings_in_days": event.earnings_in_days,
                         "error": event.error,
                     }
-                )
-                _log_periodic_agent_weight_snapshot(
-                    self.pipeline,
-                    bar_date.date().isoformat(),
-                    int(item["event_index"]),
-                    self.config.agent_weight_log_interval,
                 )
                 _emit_progress(
                     progress_callback,
@@ -649,7 +635,7 @@ class BacktestEngine:
                         "filled": event.filled,
                         "fill_price": event.fill_price,
                         "fill_reason": event.fill_reason,
-                        "weighted_score": event.weighted_score,
+                        "consensus_score": event.consensus_score,
                         "cash": float(portfolio.get_cash()),
                         "equity": float(portfolio.get_total_value()),
                         "positions": len(portfolio.positions),
@@ -713,16 +699,11 @@ class BacktestEngine:
                     timestamp=timestamp,
                     notes=fill.reason,
                 ) #reduces cash, creates position, records trade, updates holdings
-                self._open_entries[trade.symbol] = (entry_bar_date, fill.fill_price)
                 return trade, fill.reason
 
             position = portfolio.positions.get(symbol.strip().upper())
             if position is None:
                 return None, "Sell fill skipped because no open position exists."
-            entry_date, entry_price = self._open_entries.get(
-                position.symbol,
-                (entry_bar_date, position.avg_cost),
-            )
             sell_quantity = min(fill.quantity, position.quantity)
             closes_position = sell_quantity >= position.quantity
             trade = portfolio.sell(
@@ -733,16 +714,7 @@ class BacktestEngine:
                 timestamp=timestamp,
                 notes=fill.reason,
             )
-            if closes_position:
-                realized_return = (fill.fill_price - entry_price) / entry_price
-                self.pipeline.record_trade_outcome(
-                    symbol,
-                    entry_date,
-                    timestamp.date().isoformat(),
-                    realized_return,
-                )
             if symbol.strip().upper() not in portfolio.positions:
-                self._open_entries.pop(symbol.strip().upper(), None)
                 self.position_manager.clear_position(symbol)
                 self.pipeline.clear_open_position_context(symbol)
             return trade, fill.reason
@@ -945,7 +917,7 @@ def _mechanical_exit_decision(
         veto_reason = "No sellable quantity was available."
         size_adjustment = 0.0
         final_action = "HOLD"
-        weighted_score = 0.0
+        consensus_score = 0.0
     else:
         order = ExecutionOrder(
             action="SELL",
@@ -963,7 +935,7 @@ def _mechanical_exit_decision(
         veto_reason = None
         size_adjustment = recommendation.size_adjustment
         final_action = "SELL"
-        weighted_score = -1.0 if recommendation.action == "EXIT" else -0.5
+        consensus_score = -1.0 if recommendation.action == "EXIT" else -0.5
 
     macro = MacroRegime(
         as_of_date=pd.Timestamp(snapshot.timestamp).date(),
@@ -1008,13 +980,11 @@ def _mechanical_exit_decision(
     )
     return OrchestratorDecision(
         final_action=final_action,
-        weighted_score=weighted_score,
+        consensus_score=consensus_score,
         macro_regime=macro,
         analyst_signal=analyst,
         risk_decision=risk,
         execution_order=order,
-        agent_weights={},
-        signal_values={"position_manager": weighted_score},
         reasoning_chain={
             "mechanical_exit": {
                 "action": recommendation.action,
@@ -1042,29 +1012,6 @@ def _log_engine_decision(
         orchestrator._log_decision(bar_date, symbol, decision)
 
 
-def _log_periodic_agent_weight_snapshot(
-    pipeline: Any,
-    bar_date: str,
-    bar_index: int,
-    interval: int | None,
-) -> None:
-    orchestrator = getattr(pipeline, "orchestrator", None)
-    logger = getattr(orchestrator, "logger", None)
-    if orchestrator is None or logger is None:
-        return
-    cadence = interval
-    if cadence is None:
-        cadence = getattr(getattr(orchestrator, "config", None), "update_window", None)
-    if cadence is None or int(cadence) <= 0 or bar_index % int(cadence) != 0:
-        return
-    logger.log_agent_weights(
-        bar_date=bar_date,
-        weights=dict(getattr(orchestrator, "agent_weights", {})),
-        accuracies=orchestrator.recent_agent_accuracy()
-        if callable(getattr(orchestrator, "recent_agent_accuracy", None))
-        else {},
-        update_reason="periodic_bar_snapshot",
-    )
 
 def _portfolio_avg_cost(portfolio: Portfolio, symbol: str, fallback: float) -> float:
     position = portfolio.positions.get(symbol.strip().upper())
@@ -1119,13 +1066,11 @@ def _pipeline_error_decision(error: str) -> OrchestratorDecision: #if system fai
     )
     return OrchestratorDecision(
         final_action="HOLD",
-        weighted_score=0.0,
+        consensus_score=0.0,
         macro_regime=macro,
         analyst_signal=analyst,
         risk_decision=risk,
         execution_order=order,
-        agent_weights={},
-        signal_values={},
         reasoning_chain={"error": error, "failed_node": "backtest_pipeline"},
     )
 

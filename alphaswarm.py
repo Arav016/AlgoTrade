@@ -122,7 +122,7 @@ def backtest(
     )
     logger = DecisionLogger(decision_db)
     pipeline = build_ablation_pipeline(
-        AblationConfig("full_system", True, True, True),
+        AblationConfig("full_system", True, True),
         analyst_agent=AnalystAgent(),
         macro_watcher=macro_watcher,
         analyst_cache=AnalystResponseCache(llm_cache),
@@ -221,20 +221,12 @@ def ablation(
 @app.command()
 def results(
     metrics_csv: Path = typer.Option(Path("data/cache/runs/ablation/latest_ablation_results.csv"), help="Metrics CSV to display."),
-    decision_db: Path = typer.Option(Path("data/cache/logs/decisions.db"), help="Decision logging DB."),
-    show_weights: bool = typer.Option(True, help="Show latest adaptive weight snapshot if available."),
 ) -> None:
     """Show latest saved backtest or ablation metrics."""
     if metrics_csv.exists():
         _print_table(pd.read_csv(metrics_csv))
     else:
         typer.echo(f"No metrics CSV found at {metrics_csv}")
-
-    if show_weights and decision_db.exists():
-        weights = DecisionLogger(decision_db).get_agent_weight_history()
-        if not weights.empty:
-            typer.echo("\nLatest agent weights:")
-            _print_table(weights.tail(1))
 
 
 @app.command()
@@ -255,7 +247,7 @@ def paper(
         sectors = _parse_sector_map(sector)
         logger = DecisionLogger(decision_db)
         pipeline = build_ablation_pipeline(
-            AblationConfig("paper_full_system", True, True, True),
+            AblationConfig("paper_full_system", True, True),
             analyst_agent=AnalystAgent(),
             macro_watcher=_paper_macro_watcher(cache_db, lookback_days),
             analyst_cache=AnalystResponseCache(llm_cache),

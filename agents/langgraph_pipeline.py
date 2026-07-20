@@ -12,7 +12,7 @@ import pandas as pd
 from agent_schema import AnalystEvidence, AnalystSignal, ExecutionOrder, MacroRegime, MarketSnapshot, RiskDecision
 from portfolio.tracker import Portfolio, Position
 
-from .orchestrator import Orchestrator, OrchestratorDecision
+from .orchestrator import Orchestrator, OrchestratorDecision, _hold_execution_order, _hold_risk_decision
 from langgraph.graph import END, StateGraph
 
 log = logging.getLogger(__name__)
@@ -103,8 +103,7 @@ class TradingState(TypedDict):
     risk_decision: NotRequired[RiskDecision | None]
     execution_order: NotRequired[ExecutionOrder | None]
     decision: NotRequired[OrchestratorDecision | None]
-    weighted_score: NotRequired[float | None]
-    signal_values: NotRequired[dict[str, float] | None]
+    consensus_score: NotRequired[float | None]
     reasoning_chain: NotRequired[dict[str, Any] | None]
     error: NotRequired[str | None]
     failed_node: NotRequired[str | None]
@@ -170,21 +169,6 @@ class LangGraphTradingPipeline:
         """Clear entry-thesis memory when a position fully closes."""
         self.orchestrator.clear_open_position_context(symbol)
 
-    def record_trade_outcome(
-        self,
-        symbol: str,
-        entry_bar_date: str | date | datetime,
-        exit_bar_date: str | date | datetime,
-        realized_return: float,
-    ) -> dict[str, float]: #update agent weights after a trade is completed
-        """Delegate post-trade outcome recording to the adaptive orchestrator."""
-        return self.orchestrator.record_trade_outcome(
-            symbol,
-            entry_bar_date,
-            exit_bar_date,
-            realized_return,
-        )
-
     def discard_prediction(
         self,
         symbol: str,
@@ -196,14 +180,6 @@ class LangGraphTradingPipeline:
         if not callable(discard):
             return False
         return bool(discard(symbol, bar_date, reason))
-
-    def update_agent_weights(
-        self,
-        bar_date: str | date | datetime | None = None,
-        update_reason: str = "manual_langgraph_update",
-    ) -> dict[str, float]:
-        """Manually trigger adaptive weight updates when the engine requests it."""
-        return self.orchestrator.update_agent_weights(bar_date, update_reason)
 
     def macro_node(self, state: TradingState) -> TradingState:
         if _has_error(state):
@@ -364,15 +340,23 @@ class LangGraphTradingPipeline:
             updated = _without_heavy_inputs(state)
             macro_regime = updated.get("macro_regime") or _fallback_macro_regime(updated)
             analyst_signal = updated.get("analyst_signal") or _fallback_analyst_signal(updated)
-            risk_decision = updated.get("risk_decision") or _fallback_risk_decision(updated)
-            execution_order = updated.get("execution_order") or _fallback_execution_order(updated)
-            signal_values = self.orchestrator._signal_values(
+            risk_decision = updated.get("risk_decision")
+            execution_order = updated.get("execution_order")
+            if risk_decision is None and analyst_signal.signal == "HOLD":
+                risk_decision = _hold_risk_decision("Analyst signal is HOLD; Risk Manager was not invoked.")
+            elif risk_decision is None:
+                risk_decision = _fallback_risk_decision(updated)
+            if execution_order is None and analyst_signal.signal == "HOLD":
+                execution_order = _hold_execution_order("Analyst signal is HOLD; Execution Agent was not invoked.")
+            elif execution_order is None and not risk_decision.approved:
+                execution_order = _hold_execution_order(risk_decision.veto_reason or "Risk Manager rejected the trade.")
+            elif execution_order is None:
+                execution_order = _fallback_execution_order(updated)
+            consensus_action, consensus_score, consensus_details = self.orchestrator._consensus_action(
                 analyst_signal,
                 risk_decision,
                 macro_regime,
             )
-            weighted_score = self.orchestrator._weighted_score(signal_values)
-            consensus_action = self.orchestrator._action_from_score(weighted_score)
             final_action = self.orchestrator._apply_execution_gates(
                 consensus_action,
                 risk_decision,
@@ -380,27 +364,19 @@ class LangGraphTradingPipeline:
             )
             reasoning_chain = _reasoning_chain(
                 updated,
-                signal_values,
                 consensus_action,
+                consensus_details,
                 _target_position_pct(updated, self.orchestrator),
                 self.orchestrator,
             )
             decision = OrchestratorDecision(
                 final_action=final_action,
-                weighted_score=weighted_score,
+                consensus_score=consensus_score,
                 macro_regime=macro_regime,
                 analyst_signal=analyst_signal,
                 risk_decision=risk_decision,
                 execution_order=execution_order,
-                agent_weights=dict(self.orchestrator.agent_weights),
-                signal_values=signal_values,
                 reasoning_chain=reasoning_chain,
-            )
-            self.orchestrator._remember_predictions(
-                updated["symbol"],
-                updated["bar_date"],
-                signal_values,
-                final_action,
             )
             updated["decision"] = decision
             _copy_decision_outputs(updated, decision)
@@ -438,7 +414,14 @@ def build_trading_graph(pipeline: LangGraphTradingPipeline) -> GraphBuildResult:
     graph.add_node("log", pipeline.log_node)
     graph.set_entry_point("macro")
     graph.add_edge("macro", "analyst")
-    graph.add_edge("analyst", "risk")
+    graph.add_conditional_edges(
+        "analyst",
+        route_after_analyst,
+        {
+            "risk": "risk",
+            "consensus": "consensus",
+        },
+    )
     graph.add_conditional_edges(
         "risk",
         route_after_risk,
@@ -460,7 +443,8 @@ def graph_metadata(uses_langgraph: bool) -> dict[str, Any]:
         "langgraph": {
             "nodes": ["macro", "analyst", "risk", "execution", "consensus", "log"],
             "conditional_edges": {
-                "risk": "execution only when RiskDecision.approved is true and size_adjustment > 0"
+                "analyst": "risk only when AnalystSignal is BUY or SELL",
+                "risk": "execution only when RiskDecision.approved is true and size_adjustment > 0",
             },
             "uses_error_state": True,
             "uses_langgraph_package": uses_langgraph,
@@ -471,6 +455,18 @@ def graph_metadata(uses_langgraph: bool) -> dict[str, Any]:
             },
         },
     }
+
+def route_after_analyst(state: TradingState) -> Literal["risk", "consensus"]:
+    """Run Risk only when Analyst emitted an actionable signal."""
+    if _has_error(state):
+        return "consensus"
+    analyst_signal = state.get("analyst_signal")
+    if analyst_signal is None:
+        return "consensus"
+    if analyst_signal.signal == "HOLD":
+        return "consensus"
+    return "risk"
+
 
 def route_after_risk(state: TradingState) -> Literal["execution", "consensus"]:
     """Run execution only when risk approval leaves an executable trade."""
@@ -496,9 +492,10 @@ class _FallbackCompiledGraph:
     def invoke(self, state: Mapping[str, Any]) -> TradingState:
         current = self.pipeline.macro_node(dict(state))
         current = self.pipeline.analyst_node(current)
-        current = self.pipeline.risk_node(current)
-        if route_after_risk(current) == "execution":
-            current = self.pipeline.execution_node(current)
+        if route_after_analyst(current) == "risk":
+            current = self.pipeline.risk_node(current)
+            if route_after_risk(current) == "execution":
+                current = self.pipeline.execution_node(current)
         current = self.pipeline.consensus_node(current)
         return self.pipeline.log_node(current)
 
@@ -615,8 +612,7 @@ def _copy_decision_outputs(state: dict[str, Any], decision: OrchestratorDecision
             "analyst_signal": decision.analyst_signal,
             "risk_decision": decision.risk_decision,
             "execution_order": decision.execution_order,
-            "weighted_score": decision.weighted_score,
-            "signal_values": decision.signal_values,
+            "consensus_score": decision.consensus_score,
             "reasoning_chain": decision.reasoning_chain,
         }
     )
@@ -625,29 +621,32 @@ def _copy_decision_outputs(state: dict[str, Any], decision: OrchestratorDecision
 def _fallback_decision(state: Mapping[str, Any], orchestrator: Orchestrator) -> OrchestratorDecision:
     macro_regime = state.get("macro_regime") or _fallback_macro_regime(state)
     analyst_signal = state.get("analyst_signal") or _fallback_analyst_signal(state)
-    risk_decision = state.get("risk_decision") or _fallback_risk_decision(state)
-    execution_order = state.get("execution_order") or _fallback_execution_order(state)
-    signal_values = {
-        "analyst": 0.0,
-        "risk_manager": 0.0,
-        "macro_watcher": 0.0,
-    }
+    risk_decision = state.get("risk_decision")
+    execution_order = state.get("execution_order")
+    if risk_decision is None and analyst_signal.signal == "HOLD":
+        risk_decision = _hold_risk_decision("Analyst signal is HOLD; Risk Manager was not invoked.")
+    elif risk_decision is None:
+        risk_decision = _fallback_risk_decision(state)
+    if execution_order is None and analyst_signal.signal == "HOLD":
+        execution_order = _hold_execution_order("Analyst signal is HOLD; Execution Agent was not invoked.")
+    elif execution_order is None and not risk_decision.approved:
+        execution_order = _hold_execution_order(risk_decision.veto_reason or "Risk Manager rejected the trade.")
+    elif execution_order is None:
+        execution_order = _fallback_execution_order(state)
     reasoning_chain = _reasoning_chain(
         state,
-        signal_values,
         "HOLD",
+        {"decision_reason": "Fallback HOLD because the graph entered error handling."},
         _target_position_pct(state, orchestrator),
         orchestrator,
     )
     return OrchestratorDecision(
         final_action="HOLD",
-        weighted_score=0.0,
+        consensus_score=0.0,
         macro_regime=macro_regime,
         analyst_signal=analyst_signal,
         risk_decision=risk_decision,
         execution_order=execution_order,
-        agent_weights=dict(orchestrator.agent_weights),
-        signal_values=signal_values,
         reasoning_chain=reasoning_chain,
     )
 
@@ -713,8 +712,8 @@ def _fallback_execution_order(state: Mapping[str, Any]) -> ExecutionOrder:
 
 def _reasoning_chain(
     state: Mapping[str, Any],
-    signal_values: Mapping[str, float],
     consensus_action: str,
+    consensus_details: Mapping[str, Any],
     target_pct: float,
     orchestrator: Orchestrator,
 ) -> dict[str, Any]:
@@ -723,22 +722,16 @@ def _reasoning_chain(
         "failed_node": state.get("failed_node"),
         "skipped_nodes": state.get("skipped_nodes", []),
         "consensus_protocol": {
-            "formula": "weighted_score = sum(agent_weight * signal_value)",
+            "formula": "Analyst direction gated by Macro threshold, Risk approval, and Execution feasibility.",
             "buy_threshold": orchestrator.config.buy_threshold,
             "sell_threshold": orchestrator.config.sell_threshold,
             "consensus_action": consensus_action,
+            "details": dict(consensus_details),
         },
         "risk_gate_approved": bool(state.get("risk_decision") and state["risk_decision"].approved),
         "risk_portfolio_state": state.get("risk_portfolio_state"),
         "execution_action": state.get("execution_order").action if state.get("execution_order") else "HOLD",
         "target_position_pct": target_pct,
-        "agent_weights": dict(orchestrator.agent_weights),
-        "recent_accuracy": orchestrator.recent_agent_accuracy(),
-        "signal_values": dict(signal_values),
-        "adaptive_weights_note": (
-            "Weights update after completed trades via LangGraphTradingPipeline.record_trade_outcome(), "
-            "not during run_bar before realized returns exist."
-        ),
     }
 
 
