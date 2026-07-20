@@ -107,7 +107,6 @@ def backtest(
     decision_db: Path = typer.Option(Path("data/cache/logs/decisions.db"), help="Decision logging DB."),
     llm_cache: Path = typer.Option(default_llm_cache_path(), help="Analyst LLM cache."),
     output: Path = typer.Option(Path("data/cache/runs/backtest/latest_metrics.csv"), help="Metrics CSV output."),
-    weights_output: Path = typer.Option(Path("data/cache/runs/backtest/latest_agent_weight_history.csv"), help="Weight-history CSV output."),
     include_fundamentals: bool = typer.Option(False, help="Opt in to current yfinance fundamentals. Disabled by default to avoid lookahead bias in historical tests."),
     macro_lookback_days: int = typer.Option(800, help="Extra FRED macro history loaded before the backtest start date."),
 ) -> None:
@@ -158,10 +157,8 @@ def backtest(
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     row.to_csv(output, index=False)
-    logger.export_agent_weight_history_csv(weights_output)
     _print_table(row)
     typer.echo(f"Saved metrics to {output}")
-    typer.echo(f"Saved weight history to {weights_output}")
 
 
 @app.command()

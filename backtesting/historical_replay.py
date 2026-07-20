@@ -99,7 +99,7 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
     logger = DecisionLogger(config.decision_db)
     _log_step(config, "Building full-system LangGraph pipeline.")
     pipeline = build_ablation_pipeline(
-        AblationConfig("historical_replay", True, True, True),
+        AblationConfig("historical_replay", True, True),
         analyst_agent=AnalystAgent(),
         macro_watcher=macro_watcher,
         analyst_cache=AnalystResponseCache(config.llm_cache),

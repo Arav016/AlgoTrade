@@ -22,6 +22,9 @@ class RiskLimits:
     max_sector_exposure_pct: float = 0.70
     max_volatility_ratio: float = 1.3
     earnings_blackout_days: int = 5
+    risk_on_hard_limit_multiplier: float = 1.0
+    uncertain_hard_limit_multiplier: float = 0.95
+    risk_off_hard_limit_multiplier: float = 0.85
 
 
 class RiskManagerAgent(BaseAgent[RiskDecision]):
@@ -71,6 +74,9 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             sector_by_symbol,
             atr_30d_average,
         )
+        effective_limits = _effective_risk_thresholds(self.limits, macro_regime)
+        portfolio_state["regime"] = effective_limits["regime"]
+        portfolio_state["regime_hard_limit_multiplier"] = effective_limits["regime_hard_limit_multiplier"]
         self.last_portfolio_state = dict(portfolio_state)
 
         if analyst_signal.signal == "HOLD":
@@ -81,7 +87,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             self.last_risk_audit = _risk_audit_payload(
                 analyst_signal,
                 portfolio_state,
-                self.limits,
+                effective_limits,
                 earnings_in_days,
                 decision,
                 "analyst_hold",
@@ -92,7 +98,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             self.last_risk_audit = _risk_audit_payload(
                 analyst_signal,
                 portfolio_state,
-                self.limits,
+                effective_limits,
                 earnings_in_days,
                 decision,
                 "sell_exit",
@@ -104,12 +110,13 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             symbol_sector,
             portfolio_state,
             earnings_in_days,
+            effective_limits,
         )
         if hard_veto is not None:
             self.last_risk_audit = _risk_audit_payload(
                 analyst_signal,
                 portfolio_state,
-                self.limits,
+                effective_limits,
                 earnings_in_days,
                 hard_veto,
                 "python_hard_rule",
@@ -122,6 +129,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             macro_regime,
             portfolio_state,
             earnings_in_days,
+            effective_limits,
         )
         decision = self.run(context)
         if decision.approved and decision.veto_reason:
@@ -129,7 +137,7 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         self.last_risk_audit = _risk_audit_payload(
             analyst_signal,
             portfolio_state,
-            self.limits,
+            effective_limits,
             earnings_in_days,
             decision,
             "llm_judgment",
@@ -143,8 +151,10 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         macro_regime: MacroRegime,
         portfolio_state: Mapping[str, Any],
         earnings_in_days: int | None = None,
+        effective_limits: Mapping[str, Any] | None = None,
     ) -> str:
         """Build a deterministic JSON context for the LLM judgment layer."""
+        thresholds = effective_limits or _effective_risk_thresholds(self.limits, macro_regime)
         payload = {
             "task": "Evaluate whether the proposed BUY is safe to take.",
             "analyst_signal": analyst_signal.model_dump(mode="json", exclude_none=True),
@@ -153,19 +163,22 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             "macro_regime": macro_regime.model_dump(mode="json", exclude_none=True),
             "earnings_timing": {
                 "earnings_in_days": earnings_in_days,
-                "blackout_days": self.limits.earnings_blackout_days,
+                "blackout_days": thresholds["earnings_blackout_days"],
                 "hard_veto_applies": _earnings_blackout_applies(
                     earnings_in_days,
-                    self.limits.earnings_blackout_days,
+                    int(thresholds["earnings_blackout_days"]),
                 ),
             },
             "hard_limits": {
-                "max_position_pct": self.limits.max_position_pct,
-                "max_drawdown_pct": self.limits.max_drawdown_pct,
-                "max_sector_exposure_pct": self.limits.max_sector_exposure_pct,
-                "max_volatility_ratio": self.limits.max_volatility_ratio,
+                "regime": thresholds["regime"],
+                "regime_hard_limit_multiplier": thresholds["regime_hard_limit_multiplier"],
+                "max_position_pct": thresholds["max_position_pct"],
+                "max_drawdown_pct": thresholds["max_drawdown_pct"],
+                "max_sector_exposure_pct": thresholds["max_sector_exposure_pct"],
+                "max_volatility_ratio": thresholds["max_volatility_ratio"],
                 "proposed_position_pct": portfolio_state.get("proposed_position_pct"),
-                "earnings_blackout_days": self.limits.earnings_blackout_days,
+                "earnings_blackout_days": thresholds["earnings_blackout_days"],
+                "base_limits": thresholds["base_limits"],
             },
             "execution_boundary": (
                 "Risk Manager recommends size_adjustment only; Execution Agent "
@@ -180,7 +193,9 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
         symbol_sector: str,
         state: Mapping[str, Any],
         earnings_in_days: int | None = None,
+        effective_limits: Mapping[str, Any] | None = None,
     ) -> RiskDecision | None:
+        limits = effective_limits or _effective_risk_thresholds(self.limits, None)
         missing_sector_symbols = state["missing_sector_symbols"]
         if missing_sector_symbols:
             return _veto(
@@ -192,44 +207,44 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             )
 
         drawdown = state["drawdown_pct"]
-        if drawdown > self.limits.max_drawdown_pct:
+        if drawdown > limits["max_drawdown_pct"]:
             return _veto(
                 (
                     f"Portfolio drawdown is {drawdown:.1%}, above the "
-                    f"{self.limits.max_drawdown_pct:.1%} drawdown limit."
+                    f"{limits['max_drawdown_pct']:.1%} {limits['regime']} drawdown limit."
                 ),
                 "Drawdown budget is exhausted, so new risk cannot be added.",
             )
 
         volatility_ratio = state["volatility_ratio"]
-        if volatility_ratio > self.limits.max_volatility_ratio:
+        if volatility_ratio > limits["max_volatility_ratio"]:
             return _veto(
                 (
                     f"Current ATR is {volatility_ratio:.2f}x the 30-day average, "
-                    f"above the {self.limits.max_volatility_ratio:.2f}x limit."
+                    f"above the {limits['max_volatility_ratio']:.2f}x {limits['regime']} limit."
                 ),
                 "Elevated volatility makes technical stops and sizing unreliable.",
             )
 
         if _earnings_blackout_applies(
             earnings_in_days,
-            self.limits.earnings_blackout_days,
+            int(limits["earnings_blackout_days"]),
         ):
             return _veto(
                 (
                     f"Earnings are in {earnings_in_days} day(s), inside the "
-                    f"{self.limits.earnings_blackout_days}-day earnings blackout."
+                    f"{int(limits['earnings_blackout_days'])}-day earnings blackout."
                 ),
                 "Binary earnings risk is too close for a new entry.",
             )
 
         current_position_pct = state["current_position_pct"]
-        if current_position_pct >= self.limits.max_position_pct:
+        if current_position_pct >= limits["max_position_pct"]:
             return _veto(
                 (
                     f"Current {market_snapshot.symbol} position is already "
                     f"{current_position_pct:.1%}, at or above the "
-                    f"{self.limits.max_position_pct:.1%} position limit."
+                    f"{limits['max_position_pct']:.1%} {limits['regime']} position limit."
                 ),
                 "No additional exposure should be added to a max-sized position.",
             )
@@ -238,8 +253,8 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             current_position_pct=current_position_pct,
             proposed_position_pct=state["post_trade_position_pct"],
             current_sector_exposure_pct=state["current_sector_exposure_pct"],
-            max_position_pct=self.limits.max_position_pct,
-            max_sector_exposure_pct=self.limits.max_sector_exposure_pct,
+            max_position_pct=float(limits["max_position_pct"]),
+            max_sector_exposure_pct=float(limits["max_sector_exposure_pct"]),
         )
         if exposure_adjustment is not None:
             if exposure_adjustment <= 0.0:
@@ -256,8 +271,8 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
                 reasoning=(
                     f"Approved with Risk Manager size_adjustment={exposure_adjustment:.1f} "
                     f"so proposed {market_snapshot.symbol} exposure stays within the "
-                    f"{self.limits.max_position_pct:.1%} single-name and "
-                    f"{self.limits.max_sector_exposure_pct:.1%} sector limits."
+                    f"{limits['max_position_pct']:.1%} single-name and "
+                    f"{limits['max_sector_exposure_pct']:.1%} sector limits for {limits['regime']}."
                 ),
                 stress_scenario=(
                     "The main stress is that even a reduced position can still lose money; "
@@ -267,12 +282,12 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
             )
 
         sector_exposure = state["post_trade_sector_exposure_pct"]
-        if sector_exposure > self.limits.max_sector_exposure_pct:
+        if sector_exposure > limits["max_sector_exposure_pct"]:
             return _veto(
                 (
                     f"Post-trade {symbol_sector} exposure would be "
                     f"{sector_exposure:.1%}, above the "
-                    f"{self.limits.max_sector_exposure_pct:.1%} sector limit."
+                    f"{limits['max_sector_exposure_pct']:.1%} {limits['regime']} sector limit."
                 ),
                 "Correlated sector exposure would exceed the hard portfolio limit.",
             )
@@ -362,18 +377,12 @@ class RiskManagerAgent(BaseAgent[RiskDecision]):
 def _risk_audit_payload(
     analyst_signal: AnalystSignal,
     portfolio_state: Mapping[str, Any],
-    limits: RiskLimits,
+    limits: Mapping[str, Any],
     earnings_in_days: int | None,
     decision: RiskDecision,
     decision_stage: str,
 ) -> dict[str, Any]:
-    thresholds = {
-        "max_position_pct": limits.max_position_pct,
-        "max_drawdown_pct": limits.max_drawdown_pct,
-        "max_sector_exposure_pct": limits.max_sector_exposure_pct,
-        "max_volatility_ratio": limits.max_volatility_ratio,
-        "earnings_blackout_days": limits.earnings_blackout_days,
-    }
+    thresholds = dict(limits)
     values = {
         "current_position_pct": portfolio_state.get("current_position_pct"),
         "proposed_position_pct": portfolio_state.get("proposed_position_pct"),
@@ -390,24 +399,24 @@ def _risk_audit_payload(
     breaches = {
         "missing_sector_metadata": bool(portfolio_state.get("missing_sector_symbols")),
         "current_position_at_or_above_limit": (
-            float(portfolio_state.get("current_position_pct") or 0.0) >= limits.max_position_pct
+            float(portfolio_state.get("current_position_pct") or 0.0) >= thresholds["max_position_pct"]
         ),
         "post_trade_position_above_limit": (
-            float(portfolio_state.get("post_trade_position_pct") or 0.0) > limits.max_position_pct
+            float(portfolio_state.get("post_trade_position_pct") or 0.0) > thresholds["max_position_pct"]
         ),
         "drawdown_above_limit": (
-            float(portfolio_state.get("drawdown_pct") or 0.0) > limits.max_drawdown_pct
+            float(portfolio_state.get("drawdown_pct") or 0.0) > thresholds["max_drawdown_pct"]
         ),
         "post_trade_sector_above_limit": (
             float(portfolio_state.get("post_trade_sector_exposure_pct") or 0.0)
-            > limits.max_sector_exposure_pct
+            > thresholds["max_sector_exposure_pct"]
         ),
         "volatility_above_limit": (
-            float(portfolio_state.get("volatility_ratio") or 0.0) > limits.max_volatility_ratio
+            float(portfolio_state.get("volatility_ratio") or 0.0) > thresholds["max_volatility_ratio"]
         ),
         "inside_earnings_blackout": _earnings_blackout_applies(
             earnings_in_days,
-            limits.earnings_blackout_days,
+            int(thresholds["earnings_blackout_days"]),
         ),
     }
     return {
@@ -455,13 +464,53 @@ def _exposure_size_adjustment(
     return 0.0
 
 
+def _effective_risk_thresholds(
+    limits: RiskLimits,
+    macro_regime: MacroRegime | None,
+) -> dict[str, Any]:
+    regime = str(getattr(macro_regime, "regime", "UNCERTAIN") or "UNCERTAIN").upper()
+    if regime == "RISK_ON":
+        multiplier = limits.risk_on_hard_limit_multiplier
+    elif regime == "RISK_OFF":
+        multiplier = limits.risk_off_hard_limit_multiplier
+    else:
+        regime = "UNCERTAIN"
+        multiplier = limits.uncertain_hard_limit_multiplier
+
+    return {
+        "regime": regime,
+        "regime_hard_limit_multiplier": multiplier,
+        "max_position_pct": limits.max_position_pct * multiplier,
+        "max_drawdown_pct": limits.max_drawdown_pct * multiplier,
+        "max_sector_exposure_pct": limits.max_sector_exposure_pct * multiplier,
+        "max_volatility_ratio": limits.max_volatility_ratio * multiplier,
+        "earnings_blackout_days": limits.earnings_blackout_days,
+        "base_limits": {
+            "max_position_pct": limits.max_position_pct,
+            "max_drawdown_pct": limits.max_drawdown_pct,
+            "max_sector_exposure_pct": limits.max_sector_exposure_pct,
+            "max_volatility_ratio": limits.max_volatility_ratio,
+            "earnings_blackout_days": limits.earnings_blackout_days,
+        },
+    }
+
+
 def _validate_limits(limits: RiskLimits) -> None:
     _validated_pct(limits.max_position_pct, "max_position_pct")
     _validated_pct(limits.max_drawdown_pct, "max_drawdown_pct")
     _validated_pct(limits.max_sector_exposure_pct, "max_sector_exposure_pct")
     _positive_float(limits.max_volatility_ratio, "max_volatility_ratio")
+    _validate_multiplier(limits.risk_on_hard_limit_multiplier, "risk_on_hard_limit_multiplier")
+    _validate_multiplier(limits.uncertain_hard_limit_multiplier, "uncertain_hard_limit_multiplier")
+    _validate_multiplier(limits.risk_off_hard_limit_multiplier, "risk_off_hard_limit_multiplier")
     if limits.earnings_blackout_days < 0:
         raise ValueError("earnings_blackout_days cannot be negative.")
+
+
+def _validate_multiplier(value: float, field_name: str) -> None:
+    normalized = _positive_float(value, field_name)
+    if normalized > 1.0:
+        raise ValueError(f"{field_name} must be less than or equal to 1.0.")
 
 
 def _earnings_blackout_applies(

@@ -13,7 +13,7 @@ from agents import LangGraphTradingPipeline, Orchestrator, OrchestratorConfig
 from decision_logging import DecisionLogger
 from agents.execution import ExecutionAgent
 from agents.macro_watcher import MacroWatcherAgent
-from agents.risk_manager import RiskManagerAgent
+from agents.risk_manager import RiskManagerAgent, _effective_risk_thresholds, _risk_audit_payload
 from portfolio.tracker import Portfolio
 
 from .engine import BacktestConfig, BacktestEngine, BacktestResult
@@ -87,6 +87,8 @@ class CachedRiskManagerAgent:
         self.delegate = delegate
         self.cache = cache or RiskDecisionResponseCache()
         self.last_latency_ms: float | None = None
+        self.last_portfolio_state: dict[str, Any] | None = None
+        self.last_risk_audit: dict[str, Any] | None = None
 
     def assess_trade(
         self,
@@ -113,6 +115,8 @@ class CachedRiskManagerAgent:
                 earnings_in_days,
             )
             self.last_latency_ms = getattr(self.delegate, "last_latency_ms", None)
+            self.last_portfolio_state = getattr(self.delegate, "last_portfolio_state", None)
+            self.last_risk_audit = getattr(self.delegate, "last_risk_audit", None)
             return decision
 
         portfolio_state = self.delegate._portfolio_state(
@@ -123,14 +127,27 @@ class CachedRiskManagerAgent:
             sector_by_symbol,
             atr_30d_average,
         )
+        effective_limits = _effective_risk_thresholds(self.delegate.limits, macro_regime)
+        portfolio_state["regime"] = effective_limits["regime"]
+        portfolio_state["regime_hard_limit_multiplier"] = effective_limits["regime_hard_limit_multiplier"]
+        self.last_portfolio_state = dict(portfolio_state)
         hard_veto = self.delegate._check_hard_rules(
             market_snapshot,
             symbol_sector,
             portfolio_state,
             earnings_in_days,
+            effective_limits,
         )
         if hard_veto is not None:
             self.last_latency_ms = 0.0
+            self.last_risk_audit = _risk_audit_payload(
+                analyst_signal,
+                portfolio_state,
+                effective_limits,
+                earnings_in_days,
+                hard_veto,
+                "python_hard_rule",
+            )
             return hard_veto
 
         context = self.delegate.build_context(
@@ -139,17 +156,34 @@ class CachedRiskManagerAgent:
             macro_regime,
             portfolio_state,
             earnings_in_days,
+            effective_limits,
         )
         key = hashlib.sha256(context.encode("utf-8")).hexdigest()
         cached = self.cache.get(key)
         if cached is not None:
             self.last_latency_ms = 0.0
+            self.last_risk_audit = _risk_audit_payload(
+                analyst_signal,
+                portfolio_state,
+                effective_limits,
+                earnings_in_days,
+                cached,
+                "llm_judgment_cache",
+            )
             return cached
         decision = self.delegate.run(context)
         if decision.approved and decision.veto_reason:
             decision = decision.model_copy(update={"veto_reason": None})
         self.cache.set(key, decision)
         self.last_latency_ms = getattr(self.delegate, "last_latency_ms", None)
+        self.last_risk_audit = _risk_audit_payload(
+            analyst_signal,
+            portfolio_state,
+            effective_limits,
+            earnings_in_days,
+            decision,
+            "llm_judgment",
+        )
         return decision
 
 class CachedAnalystAgent:
