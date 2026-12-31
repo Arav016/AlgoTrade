@@ -14,12 +14,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agents import AnalystAgent, MacroWatcherAgent, OrchestratorConfig
+from agent_schema import ExecutionOrder
+from agents import AnalystAgent, MacroWatcherAgent, OrchestratorConfig, RiskLimits, RiskManagerAgent
 from backtesting import (
     AblationConfig,
     AnalystResponseCache,
     BacktestConfig,
     BacktestEngine,
+    BacktestFill,
     RiskDecisionResponseCache,
     build_ablation_pipeline,
 )
@@ -97,25 +99,20 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
     )
 
     logger = DecisionLogger(config.decision_db)
-    _log_step(config, "Building full-system LangGraph pipeline.")
+    _log_step(config, f"Building full-system LangGraph pipeline with {config.risk_limit_mode} risk limits and {config.fill_mode} fills.")
     pipeline = build_ablation_pipeline(
         AblationConfig("historical_replay", True, True),
         analyst_agent=AnalystAgent(),
         macro_watcher=macro_watcher,
         analyst_cache=AnalystResponseCache(config.llm_cache),
+        risk_manager=RiskManagerAgent(limits=_risk_limits_for_mode(config.risk_limit_mode)),
         risk_cache=RiskDecisionResponseCache(_risk_llm_cache_path(config.llm_cache)),
         orchestrator_config=OrchestratorConfig(),
         logger=logger,
     )
     engine = BacktestEngine(
         pipeline,
-        BacktestConfig(
-            starting_cash=config.cash,
-            market_slippage_bps=config.slippage_bps,
-            commission_per_trade=config.commission,
-            minimum_history=config.minimum_history,
-            target_position_pct=config.target_position_pct,
-        ),
+        _backtest_config_for_replay(config),
     )
     _log_step(config, "Running bar-by-bar replay through agents, consensus, risk, execution, and portfolio accounting.")
     progress = None if config.quiet else _progress_printer(config.progress_every)
@@ -142,7 +139,7 @@ def run_historical_replay(config: _ReplayConfig) -> dict[str, Any]:
     artifacts = _write_artifacts(config, result, quality)
     return {
         "config": asdict(config),
-        "metrics": _metrics_payload(result, quality),
+        "metrics": _metrics_payload(config, result, quality),
         "artifacts": {key: str(path) for key, path in artifacts.items() if path is not None},
     }
 
@@ -163,6 +160,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--commission", type=float, default=0.0, help="Commission charged per filled trade.")
     parser.add_argument("--minimum-history", type=int, default=50, help="Warm-up bars required before agents receive snapshots.")
     parser.add_argument("--target-position-pct", type=float, default=None, help="Optional target position size as a fraction of equity.")
+    parser.add_argument("--fill-mode", choices=("honest", "leaky_same_bar_close"), default="honest", help="Fill model for this replay. The leaky mode is a deliberate lookahead stress test only.")
+    parser.add_argument("--risk-limit-mode", choices=("regime", "static"), default="regime", help="Use regime-scaled hard risk limits or static base hard limits.")
     parser.add_argument("--include-fundamentals", action="store_true", help="Opt in to current yfinance fundamentals. Disabled by default to avoid lookahead bias in historical replay.")
     parser.add_argument("--cache-db", type=Path, default=default_market_cache_db(), help="SQLite market-data cache.")
     parser.add_argument("--decision-db", type=Path, default=None, help="SQLite decision log. Defaults to decision_log.db inside the run folder.")
@@ -189,6 +188,8 @@ class _ReplayConfig:
     commission: float
     minimum_history: int
     target_position_pct: float | None
+    fill_mode: str
+    risk_limit_mode: str
     include_fundamentals: bool
     run_id: str
     cache_db: Path
@@ -233,6 +234,8 @@ class _ReplayConfig:
             commission=float(args.commission),
             minimum_history=int(args.minimum_history),
             target_position_pct=args.target_position_pct,
+            fill_mode=str(args.fill_mode),
+            risk_limit_mode=str(args.risk_limit_mode),
             include_fundamentals=bool(args.include_fundamentals),
             run_id=run_id,
             cache_db=args.cache_db,
@@ -386,6 +389,54 @@ def _combined_quality_summary(quality_by_symbol: dict[str, dict[str, Any]]) -> d
 
 def _macro_start(start: str, lookback_days: int) -> str:
     return (date.fromisoformat(start) - timedelta(days=max(0, int(lookback_days)))).isoformat()
+def _backtest_config_for_replay(config: _ReplayConfig) -> BacktestConfig:
+    kwargs: dict[str, Any] = {
+        "starting_cash": config.cash,
+        "market_slippage_bps": config.slippage_bps,
+        "commission_per_trade": config.commission,
+        "minimum_history": config.minimum_history,
+        "target_position_pct": config.target_position_pct,
+    }
+    if config.fill_mode == "leaky_same_bar_close":
+        kwargs["fill_simulator"] = cheating_same_bar_fill
+    return BacktestConfig(**kwargs)
+
+
+def _risk_limits_for_mode(mode: str) -> RiskLimits:
+    if mode == "static":
+        return RiskLimits(
+            risk_on_hard_limit_multiplier=1.0,
+            uncertain_hard_limit_multiplier=1.0,
+            risk_off_hard_limit_multiplier=1.0,
+        )
+    return RiskLimits()
+
+
+def cheating_same_bar_fill(
+    order: ExecutionOrder,
+    current_bar: dict[str, Any] | pd.Series,
+    next_bar: dict[str, Any] | pd.Series,
+    market_slippage_bps: float = 5.0,
+) -> BacktestFill:
+    """Deliberate lookahead violation used only to quantify leakage impact."""
+    if order.action == "HOLD" or float(order.quantity) <= 0.0:
+        return BacktestFill(False, order.action, 0.0, None, "hold")
+    return BacktestFill(
+        filled=True,
+        action=order.action,
+        quantity=order.quantity,
+        fill_price=float(_bar_value(current_bar, "close")),
+        reason="CHEATING - same-bar close, leakage calibration only.",
+    )
+
+
+def _bar_value(bar: dict[str, Any] | pd.Series, key: str) -> Any:
+    for candidate in (key, key.lower(), key.upper(), key.title()):
+        if candidate in bar:
+            return bar[candidate]
+    raise KeyError(f"bar is missing {key!r}.")
+
+
 def _validate_replay_dates(start: str, end: str) -> None:
     start_date = date.fromisoformat(start)
     end_date = date.fromisoformat(end)
@@ -419,7 +470,7 @@ def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]
     report_path = config.output_dir / "report.md"
     config_path = config.output_dir / "config.json"
 
-    payload = _metrics_payload(result, quality)
+    payload = _metrics_payload(config, result, quality)
     pd.DataFrame([payload]).to_csv(metrics_path, index=False)
     metrics_json_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     config_path.write_text(json.dumps(config_jsonable(asdict(config)), indent=2, sort_keys=True), encoding="utf-8")
@@ -448,10 +499,12 @@ def _write_artifacts(config: _ReplayConfig, result: Any, quality: dict[str, Any]
     }
 
 
-def _metrics_payload(result: Any, quality: dict[str, Any]) -> dict[str, Any]:
+def _metrics_payload(config: _ReplayConfig, result: Any, quality: dict[str, Any]) -> dict[str, Any]:
     stats = result.portfolio.get_trade_stats()
     return {
         "symbol": result.symbol,
+        "fill_mode": config.fill_mode,
+        "risk_limit_mode": config.risk_limit_mode,
         "total_return": result.metrics.total_return,
         "annual_return": result.metrics.annual_return,
         "sharpe": result.metrics.sharpe,
@@ -537,6 +590,8 @@ def _report_markdown(
 - Macro lookback: {config.macro_lookback_days} calendar days before replay start
 - Starting cash: ${config.cash:,.2f}
 - Slippage: {config.slippage_bps:.2f} bps
+- Fill mode: {config.fill_mode}
+- Risk limit mode: {config.risk_limit_mode}
 - Commission per trade: ${config.commission:,.2f}
 - Sector map: {config.sector_map}
 
@@ -563,7 +618,8 @@ def _report_markdown(
 ## Replay Guarantees
 
 - Agents receive one warmed MarketSnapshot per ticker/bar.
-- Fill simulation uses each ticker's next bar open plus configured slippage.
+- Fill simulation uses each ticker's next bar open plus configured slippage when fill_mode is honest.
+- leaky_same_bar_close is a deliberate lookahead stress-test mode and should not be used for headline performance.
 - Indicators are computed from historical rolling/EMA calculations and the engine iterates chronologically.
 - Decisions, agent outputs, and portfolio snapshots are also persisted to SQLite.
 """
@@ -645,6 +701,8 @@ def _summary_text(result: dict[str, Any]) -> str:
     return (
         "Historical replay complete\n"
         f"  Symbol(s): {metrics['symbol']}\n"
+        f"  Fill mode: {metrics['fill_mode']}\n"
+        f"  Risk limits: {metrics['risk_limit_mode']}\n"
         f"  Total return: {metrics['total_return']:.2%}\n"
         f"  Sharpe: {metrics['sharpe']:.2f}\n"
         f"  Max drawdown: {metrics['max_drawdown']:.2%}\n"

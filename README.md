@@ -22,8 +22,8 @@ Collects all agent signals each bar, weighs them by recent accuracy, runs a cons
 ## Installation
 
 ```bash
-git clone https://github.com/yourusername/alphaswarm.git
-cd alphaswarm
+git clone https://github.com/Arav016/AlgoTrade.git
+cd AlgoTrade
 
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
@@ -183,14 +183,14 @@ decision = orchestrator.run_bar(
 )
 
 print(decision.final_action)
-print(decision.weighted_score)
+print(decision.consensus_score)
 print(decision.execution_order)
 ```
 
 The orchestrator runs Macro Watcher, Analyst, Risk Manager, then Execution Agent
-in order. It computes weighted consensus from `strategy.yaml`, applies hard
-Risk/Execution gates, logs the full reasoning chain when a logger is supplied,
-and updates agent weights through `record_outcome()` on the configured cadence.
+in order. It uses deterministic consensus: the Analyst supplies direction, Macro
+sets the confidence context, Risk gates or reduces exposure, and Execution
+describes the order. The decision path is rule-gated and deterministic.
 
 
 ## Backtest Methodology
@@ -291,7 +291,7 @@ logger.log_decision(
     bar_date="2024-01-15",
     ticker="AAPL",
     final_action="BUY",
-    weighted_score=0.72,
+    consensus_score=0.72,
     analyst_signal=analyst_signal,
     risk_decision=risk_decision,
     macro_regime=macro_regime,

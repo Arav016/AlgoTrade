@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alphaswarm"
+version = "0.1.0"
+description = "Multi-agent trading research, backtesting, and paper-trading CLI."
+requires-python = ">=3.11"
+dependencies = [
+    "yfinance",
+    "pandas",
+    "fredapi",
+    "python-dotenv",
+    "pydantic",
+    "openai",
+    "pytest",
+    "langgraph",
+    "typer",
+]
+
+[project.scripts]
+alphaswarm = "cli.main:app"
+
+[tool.setuptools]
+py-modules = ["alphaswarm"]
+
+[tool.setuptools.packages.find]
+include = [
+    "agents*",
+    "agent_schema*",
+    "analysis*",
+    "backtesting*",
+    "cli*",
+    "data*",
+    "decision_logging*",
+    "paper_trading*",
+    "portfolio*",
+]

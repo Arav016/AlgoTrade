@@ -106,6 +106,11 @@ class PaperTradingRunner:
                 if exit_recommendation.action != "HOLD":
                     order = _mechanical_exit_order(symbol, portfolio_snapshot, exit_recommendation)
                     submit = self.client.submit_order(symbol, order)
+                    if submit.submitted and order.action == "SELL":
+                        self.position_manager.confirm_reduction(
+                            symbol,
+                            exit_recommendation.trigger,
+                        )
                     results.append(
                         PaperTradingResult(
                             symbol=symbol,

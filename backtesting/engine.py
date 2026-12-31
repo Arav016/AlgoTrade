@@ -17,6 +17,20 @@ from .fill_simulator import BacktestFill, simulate_order_fill
 from .position_manager import PositionExitConfig, PositionExitRecommendation, PositionManager
 
 
+def honest_next_bar_fill(
+    order: ExecutionOrder,
+    current_bar: Mapping[str, Any],
+    next_bar: Mapping[str, Any],
+    market_slippage_bps: float = 5.0,
+) -> BacktestFill:
+    """Default leak-free fill: execute at next bar using the standard simulator."""
+    return simulate_order_fill(
+        order,
+        next_bar,
+        market_slippage_bps=market_slippage_bps,
+    )
+
+
 @dataclass(frozen=True)
 class BacktestConfig:
     """Configuration for one historical simulation run."""
@@ -27,6 +41,7 @@ class BacktestConfig:
     minimum_history: int = 50
     target_position_pct: float | None = None
     position_exit_config: PositionExitConfig = field(default_factory=PositionExitConfig)
+    fill_simulator: Callable[[ExecutionOrder, Mapping[str, Any], Mapping[str, Any], float], BacktestFill] = honest_next_bar_fill
 
 
 @dataclass(frozen=True)
@@ -130,6 +145,7 @@ class BacktestEngine:
         )
         for index, (bar_date, next_date) in enumerate(zip(snapshot_dates[:-1], snapshot_dates[1:]), start=1):
             snapshot = snapshot_by_date[bar_date] #retrieves all features for current day
+            current_bar = ohlcv_by_date.loc[bar_date]
             next_bar = ohlcv_by_date.loc[next_date] 
             portfolio.update_market_prices(
                 {snapshot.symbol: snapshot.close},
@@ -198,11 +214,12 @@ class BacktestEngine:
                     final_state = self.pipeline.invoke(state)
                     decision = final_state["decision"]
                 order = decision.execution_order
-                fill = simulate_order_fill(
+                fill = self.config.fill_simulator(
                     order,
+                    current_bar,
                     next_bar,
-                    market_slippage_bps=self.config.market_slippage_bps,
-                ) #simulates trade based on order and next bar OHLCV data
+                    self.config.market_slippage_bps,
+                ) #simulates trade based on order and OHLCV data
                 trade, fill_reason = self._apply_fill(
                     portfolio,
                     snapshot.symbol,
@@ -446,6 +463,7 @@ class BacktestEngine:
                 event_index += 1
                 snapshot = snapshots_by_symbol[symbol][bar_date]
                 next_date = next_date_by_symbol[symbol][bar_date]
+                current_bar = clean_by_symbol[symbol].loc[bar_date]
                 next_bar = clean_by_symbol[symbol].loc[next_date]
                 sector = sector_lookup.get(symbol, "UNKNOWN")
                 symbol_earnings_records = list(earnings_lookup.get(symbol, []))
@@ -513,10 +531,11 @@ class BacktestEngine:
                         final_state = self.pipeline.invoke(state)
                         decision = final_state["decision"]
                     order = decision.execution_order
-                    fill = simulate_order_fill(
+                    fill = self.config.fill_simulator(
                         order,
+                        current_bar,
                         next_bar,
-                        market_slippage_bps=self.config.market_slippage_bps,
+                        self.config.market_slippage_bps,
                     )
                     event_error = final_state.get("error")
                 except Exception as exc:  # noqa: BLE001 - a bad bar must not abort the backtest.
