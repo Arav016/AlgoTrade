@@ -3,6 +3,8 @@
 ## Multi-Agent LLM Trader
 AlgoTrade is a multi-agent trader which uses agents to collaborate, debate, and execute simulated trades under a shared market environment. Each agent has a defined role, a scoped tool set, and communicates through a structured message-passing protocol before any trade decision is committed.
 
+> For research and education only. Not financial advice; AlgoTrade only places paper (simulated) trades.
+
 ## Agents
 ### 📊 Analyst Agent
 Performs technical and fundamental analysis on a single instrument.
